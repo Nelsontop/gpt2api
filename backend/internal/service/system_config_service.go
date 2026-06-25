@@ -26,8 +26,12 @@ const (
 	SettingRetryTimeoutSeconds = "retry.timeout_seconds"
 	SettingCircuitFailures     = "tolerance.circuit_failures"
 	SettingCircuitCooldown     = "tolerance.circuit_cooldown_seconds"
-	SettingHealthCheckEnabled = "tolerance.health_check_enabled"
-	SettingHealthCheckCron    = "tolerance.health_check_cron"
+	SettingPoolTopN            = "tolerance.pool_top_n"
+	SettingPoolPrior           = "tolerance.pool_prior"
+	SettingPoolPriorMean       = "tolerance.pool_prior_mean"
+	SettingHealthCheckEnabled   = "tolerance.health_check_enabled"
+	SettingHealthCheckCron      = "tolerance.health_check_cron"
+	SettingAutoRegisterEnabled  = "tolerance.auto_register_enabled"
 	SettingGrokCFEnabled       = "grok.cf.enabled"
 	SettingGrokCFSolverURL     = "grok.cf.flaresolverr_url"
 	SettingGrokCFRefreshSec    = "grok.cf.refresh_interval_seconds"
@@ -154,6 +158,22 @@ func (s *SystemConfigService) GetBool(ctx context.Context, key string, fallback 
 	return fallback
 }
 
+// GetFloat 读 float64 配置。
+func (s *SystemConfigService) GetFloat(ctx context.Context, key string, fallback float64) float64 {
+	raw, ok := s.getRaw(ctx, key)
+	if !ok {
+		return fallback
+	}
+	var v float64
+	if err := json.Unmarshal([]byte(raw), &v); err == nil {
+		return v
+	}
+	if n, err := strconv.ParseFloat(strings.Trim(raw, "\""), 64); err == nil {
+		return n
+	}
+	return fallback
+}
+
 // GetUint64 读 uint64 配置。
 func (s *SystemConfigService) GetUint64(ctx context.Context, key string, fallback uint64) uint64 {
 	raw, ok := s.getRaw(ctx, key)
@@ -253,7 +273,7 @@ func (s *SystemConfigService) RetryTimeout(ctx context.Context, fallback time.Du
 
 // CircuitFailureThreshold 连续失败达到该次数后才把账号置为熔断。
 func (s *SystemConfigService) CircuitFailureThreshold(ctx context.Context) int64 {
-	v := s.GetInt(ctx, SettingCircuitFailures, 3)
+	v := s.GetInt(ctx, SettingCircuitFailures, 2)
 	if v <= 0 {
 		return 1
 	}
@@ -269,10 +289,44 @@ func (s *SystemConfigService) CircuitCooldownSeconds(ctx context.Context) int64 
 	return v
 }
 
+// PoolTopN 选号时从前 N 名中加权随机选择，N 越大分布越均匀。
+func (s *SystemConfigService) PoolTopN(ctx context.Context) int64 {
+	v := s.GetInt(ctx, SettingPoolTopN, 3)
+	if v < 1 {
+		return 1
+	}
+	return v
+}
+
+// PoolPrior 贝叶斯成功率估计的先验样本数。
+func (s *SystemConfigService) PoolPrior(ctx context.Context) float64 {
+	v := s.GetFloat(ctx, SettingPoolPrior, 5.0)
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// PoolPriorMean 贝叶斯成功率估计的先验均值（0-1）。
+func (s *SystemConfigService) PoolPriorMean(ctx context.Context) float64 {
+	v := s.GetFloat(ctx, SettingPoolPriorMean, 0.8)
+	if v < 0 {
+		v = 0
+	}
+	if v > 1 {
+		v = 1
+	}
+	return v
+}
 
 // HealthCheckEnabled 是否启用账号健康巡检。
 func (s *SystemConfigService) HealthCheckEnabled(ctx context.Context) bool {
 	return s.GetBool(ctx, SettingHealthCheckEnabled, true)
+}
+
+// AutoRegisterEnabled 巡检时是否调用自动注册接口补号，默认关闭。
+func (s *SystemConfigService) AutoRegisterEnabled(ctx context.Context) bool {
+	return s.GetBool(ctx, SettingAutoRegisterEnabled, false)
 }
 
 // HealthCheckCron 巡检 cron 表达式。
