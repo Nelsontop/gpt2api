@@ -50,7 +50,7 @@ func MountAPI(r *gin.Engine, deps *bootstrap.Deps) {
 	sysCfgSvc := service.NewSystemConfigService(sysCfgRepo)
 	proxySvc := service.NewProxyService(proxyRepo, deps.AES)
 
-	pool := service.NewAccountPool(accountRepo, 30*time.Second)
+	pool := service.NewAccountPool(accountRepo, sysCfgSvc, 30*time.Second)
 	accountAdminSvc := service.NewAccountAdminService(accountRepo, pool, deps.AES)
 	providers := factory.Build()
 	genSvc := service.NewGenerationService(deps.DB, genRepo, pool, billingSvc, providers, service.ConfigPriceFn(sysCfgSvc), deps.AES, proxySvc, sysCfgSvc)

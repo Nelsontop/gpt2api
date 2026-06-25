@@ -11,6 +11,8 @@ package service
 import (
 	"context"
 	"fmt"
+	"math/rand"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,6 +36,7 @@ type suspectEntry struct {
 // AccountPool 多 provider 共用一个池实例，内部按 provider 分桶。
 type AccountPool struct {
 	repo     *repo.AccountRepo
+	cfgSvc   *SystemConfigService
 	cacheTTL time.Duration
 	mu       sync.RWMutex
 	buckets  map[string]*providerBucket // key: provider
@@ -63,12 +66,13 @@ type providerBucket struct {
 }
 
 // NewAccountPool 构造。
-func NewAccountPool(r *repo.AccountRepo, cacheTTL time.Duration) *AccountPool {
+func NewAccountPool(r *repo.AccountRepo, cfgSvc *SystemConfigService, cacheTTL time.Duration) *AccountPool {
 	if cacheTTL <= 0 {
 		cacheTTL = 30 * time.Second
 	}
 	return &AccountPool{
 		repo:       r,
+		cfgSvc:     cfgSvc,
 		cacheTTL:   cacheTTL,
 		buckets:    make(map[string]*providerBucket),
 		busy:       make(map[uint64]struct{}),
@@ -439,8 +443,8 @@ func (p *AccountPool) PickConcurrent(ctx context.Context, provider string, predi
 		return nil, errcode.NoAvailableAcc
 	}
 
-	// 选择综合评分最高的账号（多维度评分策略）
-	selected := p.selectBestAccount(candidates)
+	// 从评分前 N 名中加权随机选择（多维度评分策略）
+	selected := p.selectFromTopN(ctx, candidates)
 	p.increaseActive(selected.ID)
 	return selected, nil
 }
@@ -470,24 +474,73 @@ func (p *AccountPool) canAcceptMore(acc *model.Account) bool {
 	return current < maxConn
 }
 
-// selectBestAccount 选择综合评分最高的账号。
-// 评分维度：成功率(40%) + 负载(30%) + 权重(20%) + 响应时间(10%)
-func (p *AccountPool) selectBestAccount(candidates []*model.Account) *model.Account {
+// selectFromTopN 对候选账号评分后，从前 N 名中加权随机选择。
+// N 由 config PoolTopN 控制，默认 3。
+// 权重随机：得分越高的账号被选中概率越大，但不是总是选同一个。
+func (p *AccountPool) selectFromTopN(ctx context.Context, candidates []*model.Account) *model.Account {
 	if len(candidates) == 0 {
 		return nil
 	}
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
 
-	var best *model.Account
-	bestScore := -1.0
+	// 计算每个账号的评分
+	scores := make([]float64, len(candidates))
+	for i, acc := range candidates {
+		scores[i] = p.scoreAccount(acc)
+	}
 
-	for _, acc := range candidates {
-		score := p.scoreAccount(acc)
-		if score > bestScore {
-			bestScore = score
-			best = acc
+	// 按评分降序排序（保留原始索引）
+	idx := make([]int, len(candidates))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(a, b int) bool {
+		return scores[idx[a]] > scores[idx[b]]
+	})
+
+	// 取前 N 名
+	topN := int(p.cfgSvc.PoolTopN(ctx))
+	if topN > len(idx) {
+		topN = len(idx)
+	}
+	topIdx := idx[:topN]
+
+	// 加权随机选择：权重=各自得分（确保权重非负）
+	topScores := make([]float64, topN)
+	for i, origIdx := range topIdx {
+		s := scores[origIdx]
+		if s < 0 {
+			s = 0
+		}
+		topScores[i] = s
+	}
+
+	selectedIdx := weightedRandomSelect(topScores)
+	return candidates[topIdx[selectedIdx]]
+}
+
+// weightedRandomSelect 按权重随机选择一个索引。
+// weights[i] 越大，选中 i 的概率越高。
+func weightedRandomSelect(weights []float64) int {
+	total := 0.0
+	for _, w := range weights {
+		total += w
+	}
+	if total == 0 {
+		return rand.Intn(len(weights)) // 全零权重时均匀随机
+	}
+
+	r := rand.Float64() * total
+	cumulative := 0.0
+	for i, w := range weights {
+		cumulative += w
+		if r <= cumulative {
+			return i
 		}
 	}
-	return best
+	return len(weights) - 1 // 浮点精度兜底
 }
 
 // scoreAccount 计算账号综合评分，分数越高优先级越高
@@ -541,13 +594,16 @@ func (p *AccountPool) scoreAccount(acc *model.Account) float64 {
 	return finalScore
 }
 
-// getSuccessRate 计算账号成功率
+// getSuccessRate 用贝叶斯平均计算账号成功率估计。
+// 先验 prior 和 priorMean 由 config 控制，默认 prior=5, priorMean=0.8。
+// 新账号 (0成功+0失败) → (5*0.8)/(5) = 0.8，不再是满分1.0。
+// 有实际数据的账号随数据量增大趋近真实成功率。
 func (p *AccountPool) getSuccessRate(acc *model.Account) float64 {
-	total := acc.SuccessCount + uint64(acc.ErrorCount)
-	if total == 0 {
-		return 1.0 // 新账号默认100%
-	}
-	return float64(acc.SuccessCount) / float64(total)
+	prior := p.cfgSvc.PoolPrior(context.Background())
+	priorMean := p.cfgSvc.PoolPriorMean(context.Background())
+
+	total := float64(acc.SuccessCount) + float64(acc.ErrorCount)
+	return (float64(acc.SuccessCount) + prior*priorMean) / (total + prior)
 }
 
 // getLatencyScore 计算响应时间评分

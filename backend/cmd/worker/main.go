@@ -54,7 +54,7 @@ func main() {
 		accountRepo := repo.NewAccountRepo(deps.DB)
 		openaiOAuthSvc := service.NewOpenAIOAuthService(sysCfgSvc)
 		testSvc := service.NewAccountTestService(accountRepo, proxySvc, sysCfgSvc, openaiOAuthSvc, deps.AES)
-		pool := service.NewAccountPool(accountRepo, 30*time.Second)
+		pool := service.NewAccountPool(accountRepo, sysCfgSvc, 30*time.Second)
 		service.NewAccountHealthCheckService(accountRepo, testSvc, pool, sysCfgSvc).Start(context.Background())
 			service.NewAccountPoolRecoveryService(accountRepo, testSvc, pool, sysCfgSvc).Start(context.Background())
 	}

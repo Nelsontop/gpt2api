@@ -49,7 +49,7 @@ func MountOpenAI(r *gin.Engine, deps *bootstrap.Deps) {
 	billingSvc := service.NewBillingService(deps.DB, walletRepo)
 	sysCfgSvc := service.NewSystemConfigService(sysCfgRepo)
 	proxySvc := service.NewProxyService(proxyRepo, deps.AES)
-	pool := service.NewAccountPool(accountRepo, 30*time.Second)
+	pool := service.NewAccountPool(accountRepo, sysCfgSvc, 30*time.Second)
 	providers := factory.Build()
 	genSvc := service.NewGenerationService(deps.DB, genRepo, pool, billingSvc, providers, service.ConfigPriceFn(sysCfgSvc), deps.AES, proxySvc, sysCfgSvc)
 	chatSvc := service.NewChatService(deps.DB, genRepo, pool, billingSvc, sysCfgSvc, deps.AES, proxySvc)

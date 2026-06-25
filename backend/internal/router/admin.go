@@ -45,8 +45,12 @@ func MountAdmin(r *gin.Engine, deps *bootstrap.Deps) *service.AccountPool {
 	promoRepo := repo.NewPromoRepo(deps.DB)
 	dashboardRepo := repo.NewDashboardRepo(deps.DB)
 
+	// === config + proxy (needed before pool) ===
+	sysCfgSvc := service.NewSystemConfigService(sysCfgRepo)
+	proxySvc := service.NewProxyService(proxyRepo, deps.AES)
+
 	// === pool ===
-	pool := service.NewAccountPool(accountRepo, 30*time.Second)
+	pool := service.NewAccountPool(accountRepo, sysCfgSvc, 30*time.Second)
 
 	// === services ===
 	adminAuth := service.NewAdminAuthService(adminRepo, deps.JWT)
@@ -55,8 +59,6 @@ func MountAdmin(r *gin.Engine, deps *bootstrap.Deps) *service.AccountPool {
 	billingSvc := service.NewBillingService(deps.DB, walletRepo)
 	cdkSvc := service.NewCDKService(deps.DB, billingSvc)
 	promoSvc := service.NewAdminPromoService(promoRepo)
-	sysCfgSvc := service.NewSystemConfigService(sysCfgRepo)
-	proxySvc := service.NewProxyService(proxyRepo, deps.AES)
 	openaiOAuth := service.NewOpenAIOAuthService(sysCfgSvc)
 	accountTest := service.NewAccountTestService(accountRepo, proxySvc, sysCfgSvc, openaiOAuth, deps.AES)
 	// 把测试服务注入 AccountAdminService，使 Test/Refresh/BatchRefresh 走得通。
