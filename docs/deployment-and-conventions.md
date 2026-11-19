@@ -12,6 +12,12 @@
 
 **Ports:** api=17180, admin=17188, openai=17200, user-web=5173, admin-web=5174
 
+### Rebuild pitfalls (this host)
+
+- **`$HOME` is read-only.** buildx writes `~/.docker/buildx/activity/`, so a plain `docker compose --build` fails with `failed to update builder last activity time: ... read-only file system`. Redirect the state dirs: `export DOCKER_CONFIG=/tmp/docker-config BUILDX_CONFIG=/tmp/buildx-config`. No credentials live in `~/.docker` on this host, so this is safe.
+- **`/tmp` is a per-invocation tmpfs.** A `mkdir -p` in one shell call is gone in the next; create `GOCACHE`/`GOTMPDIR` in the *same* shell as the `go build`, e.g. `export GOCACHE=/tmp/gc GOTMPDIR=/tmp/gt && mkdir -p $GOCACHE $GOTMPDIR && go build ...`. The default `~/.cache/go-build` is also read-only.
+- **Verify what actually shipped**, not just that compose exited 0: `docker inspect -f '{{.State.StartedAt}} {{.Image}}' klein-api-local` must change, and `grep -ac <new-symbol> backend/bin/docker/api` must be ≥1. Compile-time constants may be link-trimmed out of binaries that never reach the code path (e.g. `admin`/`worker` do not link `provider/gpt`'s image2 path).
+
 ## Conventions
 
 - **Error codes:** HTTP_STATUS + 3-digit sub-code (e.g., 400101=InvalidParam). `errcode.Error` struct with Wrap/WithMsg.
