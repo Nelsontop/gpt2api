@@ -1568,12 +1568,15 @@ func webImage2Diag(conversationID string, fileIDs, sedimentIDs, directURLs, urls
 	return fmt.Sprintf("conversation_id=%s file_ids=%d sediment_ids=%d direct_urls=%d resolved_urls=%d download_errors=%d first_download_error=%s text=%s", conversationID, len(fileIDs), len(sedimentIDs), len(directURLs), len(urls), len(downloadErrs), firstString(downloadErrs), snippet([]byte(text), 120))
 }
 
+// image2MainModel 是 GPT Image 2 走 Codex responses 通路时使用的主模型。
+const image2MainModel = "gpt-6.1-sol"
+
 func mainModelForImage2(model string) string {
 	model = strings.TrimSpace(model)
 	if idx := strings.LastIndex(model, "/"); idx > 0 {
-		return model[:idx] + "/gpt-5.5"
+		return model[:idx] + "/" + image2MainModel
 	}
-	return "gpt-5.5"
+	return image2MainModel
 }
 
 func responseEndpoint(base string) string {
