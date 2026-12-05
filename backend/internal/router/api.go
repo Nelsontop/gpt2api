@@ -26,6 +26,11 @@ func MountAPI(r *gin.Engine, deps *bootstrap.Deps) {
 	v1.GET("/ping", func(c *gin.Context) {
 		c.JSON(200, gin.H{"pong": true})
 	})
+	// 断流治理指标只读快照（进程内 atomic 计数，重启归零，不落库）。
+	// 挂在 API 服务是因为 /api/v1/gen 的生成任务在本进程执行流式调用。
+	v1.GET("/stream-stats", func(c *gin.Context) {
+		c.JSON(200, gin.H{"ok": true, "data": service.StreamBreakStats()})
+	})
 
 	// 公开接口（无需鉴权）- 需要在 DB 初始化之后
 	// AT 导入将在 DB check 之后注册（见下方）

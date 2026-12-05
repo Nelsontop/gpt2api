@@ -9,10 +9,16 @@
 # 使用：
 #   cd /vol3/1000/workspace/gpt/gpt2api
 #   docker compose -f deploy/docker-compose.local-runtime.yml up -d --build
+#
+# 镜像 tag（回滚点）：
+#   后端镜像 tag 由 KLEIN_BACKEND_TAG 决定，默认 local-runtime（向后兼容）。
+#   重建时按 commit sha 打 tag，避免新镜像把上一版顶成 dangling：
+#   KLEIN_BACKEND_TAG=$(git rev-parse --short HEAD) docker compose -f deploy/docker-compose.local-runtime.yml up -d --build api admin openai worker
+#   回滚：KLEIN_BACKEND_TAG=<旧 sha> docker compose -f deploy/docker-compose.local-runtime.yml up -d api admin openai worker
 # =====================================================
 
 x-backend-base: &backend-base
-  image: klein_ai/backend:local-runtime
+  image: klein_ai/backend:${KLEIN_BACKEND_TAG:-local-runtime}
   build:
     context: ../backend
     dockerfile: ../deploy/docker/backend-runtime.Dockerfile

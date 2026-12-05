@@ -32,6 +32,12 @@ import (
 func MountOpenAI(r *gin.Engine, deps *bootstrap.Deps) {
 	v1 := r.Group("/v1")
 	v1.GET("/health", func(c *gin.Context) { c.JSON(200, gin.H{"ok": true}) })
+	// 断流治理指标只读快照（进程内 atomic 计数，重启归零，不落库）。
+	// 必须挂在承载流式生成的进程上：本服务处理 /v1/images|chat 的流式请求，
+	// 断流计数发生在本地进程；挂到 admin 只会读到恒为 0 的副本。
+	v1.GET("/stream-stats", func(c *gin.Context) {
+		c.JSON(200, gin.H{"ok": true, "data": service.StreamBreakStats()})
+	})
 
 	if deps.DB == nil {
 		// 降级：DB 未连，受 KEY 保护的路由不挂载
