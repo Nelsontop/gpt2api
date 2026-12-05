@@ -33,6 +33,13 @@ scripts/deploy_web_fix.py
 tools/check_remote_*.py
 tools/inspect_*_trace.py
 
+# 工具运行时状态（.omc 的 sessions/hud-state 等，属本机临时数据）
+.omc/
+**/.omc/
+
+# 本地调试脚本：内含硬编码 JWT 签名密钥，禁止入库（见 cmd/gen_token/main.go）
+cmd/gen_token/
+
 # OS
 .DS_Store
 Thumbs.db
