@@ -35,6 +35,7 @@ func NewRedis(c *config.Redis) (*redis.Client, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := cli.Ping(ctx).Err(); err != nil {
+		_ = cli.Close()
 		return nil, fmt.Errorf("ping redis: %w", err)
 	}
 

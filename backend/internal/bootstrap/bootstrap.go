@@ -26,6 +26,10 @@ import (
 	"github.com/kleinai/backend/pkg/version"
 )
 
+// startupConnectTimeout 是启动阶段等待单个依赖（MySQL/Redis）就绪的最长时间。
+// 用于吸收容器编排下依赖启动慢于本服务的情况，典型如 MySQL 初始化需十余秒。
+const startupConnectTimeout = 30 * time.Second
+
 // Deps 启动后向业务层注入的依赖集合。
 type Deps struct {
 	Cfg     *config.Config
@@ -66,8 +70,12 @@ func Init(serviceName string) (*Deps, error) {
 		return nil, fmt.Errorf("init aes: %w", err)
 	}
 
-	db, err := database.NewMySQL(&cfg.MySQL)
-	if err != nil {
+	var db *gorm.DB
+	if err := retryConnect("mysql", startupConnectTimeout, func() error {
+		var e error
+		db, e = database.NewMySQL(&cfg.MySQL)
+		return e
+	}); err != nil {
 		// dev 下允许暂时跑空依赖（仅 healthz 可用），但日志告警
 		if cfg.IsDev() {
 			logger.L().Warn("mysql unavailable, running in degraded mode", zap.Error(err))
@@ -77,8 +85,12 @@ func Init(serviceName string) (*Deps, error) {
 		}
 	}
 
-	rdb, err := database.NewRedis(&cfg.Redis)
-	if err != nil {
+	var rdb *redis.Client
+	if err := retryConnect("redis", startupConnectTimeout, func() error {
+		var e error
+		rdb, e = database.NewRedis(&cfg.Redis)
+		return e
+	}); err != nil {
 		if cfg.IsDev() {
 			logger.L().Warn("redis unavailable, running in degraded mode", zap.Error(err))
 			rdb = nil
@@ -100,6 +112,28 @@ func Init(serviceName string) (*Deps, error) {
 		Limiter: limiter,
 		AES:     aes,
 	}, nil
+}
+
+// retryConnect 对尚未就绪的依赖做指数退避重试，直到成功或超时。
+func retryConnect(dep string, timeout time.Duration, fn func() error) error {
+	deadline := time.Now().Add(timeout)
+	delay := 500 * time.Millisecond
+	for {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		logger.L().Warn("dependency not ready, retrying",
+			zap.String("dep", dep),
+			zap.Duration("retry_in", delay),
+			zap.Error(err),
+		)
+		time.Sleep(delay)
+		delay = min(delay*2, 5*time.Second)
+	}
 }
 
 func initAES(raw string) (*crypto.AESGCM, error) {
