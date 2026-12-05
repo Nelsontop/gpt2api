@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -301,21 +302,9 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		// 正文被上游/代理中途掐断；同一 token 同代理下 Go crypto/tls、仓库 uTLS、curl(OpenSSL)
 		// 三条栈都能 200，chatgpt web.conversation 近 7 天 28 次仅 1 次报错 → 单次抖动而非拦截。
 		// 因此同账号最多再试 streamRetryMax 次（共 3 次尝试），每次都是新的请求与连接。
-		var out *provider.Result
-		for streamAttempt := 1; ; streamAttempt++ {
-			rctx, cancel := context.WithTimeout(ctx, timeout)
-			out, err = prov.Generate(rctx, provReq)
-			cancel()
-			if err == nil || !isStreamReadError(err) || !streamRetryAllowed(streamAttempt) {
-				break
-			}
-			log.Warn("provider stream broken, retrying same account",
-				zap.Int("attempt", attempt),
-				zap.Int("stream_attempt", streamAttempt),
-				zap.Uint64("account_id", picked.ID),
-				zap.Error(err),
-			)
-		}
+		// 重试循环抽到 callProviderWithStreamRetry：分支条件、次数、错误传递与抽取前完全一致，
+		// 唯一新增的是"命中一次断流 / 发起一次重试 / 3 次仍断流"三个计数事件（见 StreamBreakStats）。
+		out, err := callProviderWithStreamRetry(ctx, prov, provReq, timeout, log, picked.ID, attempt)
 		if err == nil {
 			res = out
 			break
@@ -351,14 +340,18 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		// 最坏 9 次上游调用，纯烧预算与时长。此时直接以当前错误收尾，剩余 attempt 不再消耗。
 		// 其它错误（401/429/5xx/moderation 等）不进入该分支，轮换语义保持不变。
 		if isStreamReadError(err) {
-			hasOther := s.pool.HasOtherAccount(ctx, t.Provider, picked.ID)
+			hasOther := s.pool.HasOtherAccountWhere(ctx, t.Provider, picked.ID, taskAccountPredicate(t, params))
 			if shouldAbortRotationOnStream(err, hasOther) {
-				log.Warn("provider stream broken and no other account available, stop rotation",
+				// 这条日志带上三个累计计数：真机回归时要能直接看出
+				// "这条分支到底走到过几次"，而不是只能从"日志没出现"反推上游没抖。
+				fields := []zap.Field{
 					zap.Int("attempt", attempt),
 					zap.Int("max_attempts", maxAttempts),
 					zap.Uint64("account_id", picked.ID),
 					zap.Error(err),
-				)
+				}
+				log.Warn("provider stream broken and no other account available, stop rotation",
+					append(fields, streamBreakCounterFields()...)...)
 				break
 			}
 		}
@@ -504,28 +497,9 @@ func (s *GenerationService) pickAccountForTask(ctx context.Context, t *model.Gen
 		return nil, errcode.NoAvailableAcc
 	}
 
-	// isAccountAvailable checks that an account is in a healthy, schedulable state.
-	isAccountAvailable := func(acc *model.Account) bool {
-		if acc == nil {
-			return false
-		}
-		if acc.Status != model.AccountStatusEnabled {
-			return false
-		}
-		if acc.LastTestStatus == model.AccountTestFail {
-			return false
-		}
-		if acc.CooldownUntil != nil && time.Now().UTC().Before(*acc.CooldownUntil) {
-			return false
-		}
-		if acc.AccessTokenExpiresAt != nil && time.Now().UTC().After(*acc.AccessTokenExpiresAt) {
-			return false
-		}
-		if acc.IsImageQuotaExhausted() {
-			return false
-		}
-		return true
-	}
+	// isAccountAvailable 是包级 accountSchedulable 的别名：pick 与「是否还有其它可换账号」
+	// 共用同一套可用性规则，避免两份规则各自漂移。
+	isAccountAvailable := accountSchedulable
 
 	if t.Provider != model.ProviderGPT || t.Kind != string(provider.KindImage) || !strings.EqualFold(t.ModelCode, "gpt-image-2") {
 		// 使用 PickConcurrent 支持多并发，替代 ReserveWhere
@@ -579,6 +553,53 @@ func shouldUseGPTWebRoute(params map[string]any) bool {
 
 func isCodexOAuthAccount(acc *model.Account) bool {
 	return acc != nil && acc.Provider == model.ProviderGPT && acc.AuthType == model.AuthTypeOAuth && strings.EqualFold(accountOAuthClientID(acc), codexOAuthClientID)
+}
+
+// accountSchedulable 判断账号当前是否处于可调度状态：启用中、最近自检非失败、
+// 不在冷却、access token 未过期、图片配额未耗尽。
+// 原为 pickAccountForTask 内的局部闭包 isAccountAvailable，提为包级以便
+// HasOtherAccountWhere 的判定复用同一套规则，避免两份规则各自漂移。
+func accountSchedulable(acc *model.Account) bool {
+	if acc == nil {
+		return false
+	}
+	if acc.Status != model.AccountStatusEnabled {
+		return false
+	}
+	if acc.LastTestStatus == model.AccountTestFail {
+		return false
+	}
+	if acc.CooldownUntil != nil && time.Now().UTC().Before(*acc.CooldownUntil) {
+		return false
+	}
+	if acc.AccessTokenExpiresAt != nil && time.Now().UTC().After(*acc.AccessTokenExpiresAt) {
+		return false
+	}
+	if acc.IsImageQuotaExhausted() {
+		return false
+	}
+	return true
+}
+
+// taskAccountPredicate 把 pickAccountForTask 的任务级约束收敛成一个 predicate，
+// 供「换下一个账号是否还有意义」的判定使用（返回 nil 表示沿用纯 ID 排除语义）。
+func taskAccountPredicate(t *model.GenerationTask, params map[string]any) func(*model.Account) bool {
+	if t == nil {
+		return nil
+	}
+	gptImage2 := t.Provider == model.ProviderGPT && t.Kind == string(provider.KindImage) && strings.EqualFold(t.ModelCode, "gpt-image-2")
+	return func(acc *model.Account) bool {
+		if !accountSchedulable(acc) {
+			return false
+		}
+		if !gptImage2 {
+			return true
+		}
+		// gpt-image-2：pick 优先 Codex，缺失时 fallback 到任意 OAuth 账号走 web 线，
+		// 取并集后等价于「OAuth 且可调度」。此处刻意不判 accountRequiresCodexRoute，
+		// 否则会把「存在 web fallback 账号」误判成「没账号可换」而提前终止轮换。
+		return acc.AuthType == model.AuthTypeOAuth
+	}
 }
 
 func strParamAny(p map[string]any, key, def string) string {
@@ -1389,6 +1410,111 @@ func retryableProviderError(err error) bool {
 		strings.Contains(msg, "returned 0 image") ||
 		strings.Contains(msg, "http 5") || // 5xx
 		strings.Contains(msg, "curltransport: exit status 35") // SSL connect error
+}
+
+// callProviderWithStreamRetry 发起一次 provider 调用；命中断流（isStreamReadError）时
+// 同账号最多再试 streamRetryMax 次，即总共最多 3 次尝试，每次都是新的请求与连接。
+//
+// 从 runTask 抽出只为让这条分支能被单测直接驱动（此前它只有真机日志，且 2026-12-05 回归时
+// "provider stream broken, retrying same account" 一次都没打出来，无法区分"没触发"与"触发了
+// 但不可观测"）。判定与重试次数与抽取前逐字一致，新增的只有三个计数事件：
+// stream_break_total（每命中一次断流）、stream_retry_total（每发起一次同账号重试）、
+// stream_break_giveup_total（重试预算用尽仍为断流，进入账号级断流终态）。
+func callProviderWithStreamRetry(
+	ctx context.Context,
+	prov provider.Provider,
+	req *provider.Request,
+	timeout time.Duration,
+	log *zap.Logger,
+	accountID uint64,
+	attempt int,
+) (*provider.Result, error) {
+	var (
+		out *provider.Result
+		err error
+	)
+	for streamAttempt := 1; ; streamAttempt++ {
+		rctx, cancel := context.WithTimeout(ctx, timeout)
+		out, err = prov.Generate(rctx, req)
+		cancel()
+		if err == nil || !isStreamReadError(err) {
+			return out, err
+		}
+		// 断流命中：先计数（含最后一次"不再重试"的放弃），再判断是否还剩重试预算。
+		noteStreamBreak()
+		if !streamRetryAllowed(streamAttempt) {
+			// 内层预算用尽仍断流 = 断流终态（外层是否继续轮换由 shouldAbortRotationOnStream 决定，
+			// 与本计数无关；这里记的是"同账号这条链路已经烧满 3 次上游调用"）。
+			noteStreamBreakGiveup()
+			return out, err
+		}
+		noteStreamRetry()
+		fields := []zap.Field{
+			zap.Int("attempt", attempt),
+			zap.Int("stream_attempt", streamAttempt),
+			zap.Uint64("account_id", accountID),
+			zap.Error(err),
+		}
+		log.Warn("provider stream broken, retrying same account",
+			append(fields, streamBreakCounterFields()...)...)
+	}
+}
+
+// 断流治理的进程内计数器（包级原子量，只增不减）。
+//
+// 存在理由：内层同账号重试（streamRetryMax）与"无其它账号直接收尾"两条分支此前只有单测覆盖，
+// 2026-12-05 真机回归时上游没抖，两条日志一次都没打印，事后只能靠"日志缺失"推断分支没走到。
+// 现在三个关键事件各有计数并随日志打印，日志本身就能回答"这条分支被走到过几次"。
+// 纯计数，不参与任何错误分类 / 重试 / 熔断判定。
+var (
+	// streamBreakTotal 命中 isStreamReadError 的次数（含最后一次放弃的那次），键名 stream_break_total。
+	streamBreakTotal atomic.Int64
+	// streamRetryTotal 发起同账号重试的次数（不含首发），键名 stream_retry_total。
+	streamRetryTotal atomic.Int64
+	// streamBreakGiveupTotal 同账号重试预算用尽、仍为断流而进入断流终态的次数，键名 stream_break_giveup_total。
+	streamBreakGiveupTotal atomic.Int64
+)
+
+const (
+	streamBreakTotalKey       = "stream_break_total"
+	streamRetryTotalKey       = "stream_retry_total"
+	streamBreakGiveupTotalKey = "stream_break_giveup_total"
+)
+
+// StreamBreakStats 返回断流治理计数的只读快照。
+// 每次调用都新建 map，调用方改这个 map 不会影响内部计数（不返回内部状态本身）；
+// 后续接监控 / 管理接口时直接用这份快照即可，当前不挂任何路由。
+//
+// 读取顺序是 giveup → retry → break：后两者都在 break 之后自增，先读"后发生的"再读 break，
+// 保证并发下快照里不会出现 retry / giveup 大于 break 的倒挂。
+func StreamBreakStats() map[string]int64 {
+	giveup := streamBreakGiveupTotal.Load()
+	retry := streamRetryTotal.Load()
+	brk := streamBreakTotal.Load()
+	return map[string]int64{
+		streamBreakTotalKey:       brk,
+		streamRetryTotalKey:       retry,
+		streamBreakGiveupTotalKey: giveup,
+	}
+}
+
+// noteStreamBreak 记录一次断流命中（由重试循环在 isStreamReadError 为真时调用）。
+func noteStreamBreak() { streamBreakTotal.Add(1) }
+
+// noteStreamRetry 记录一次同账号重试（首发不计）。
+func noteStreamRetry() { streamRetryTotal.Add(1) }
+
+// noteStreamBreakGiveup 记录一次"重试预算用尽仍断流"的断流终态。
+func noteStreamBreakGiveup() { streamBreakGiveupTotal.Add(1) }
+
+// streamBreakCounterFields 把三个累计计数转成日志字段，附加到断流相关日志上。
+func streamBreakCounterFields() []zap.Field {
+	stats := StreamBreakStats()
+	return []zap.Field{
+		zap.Int64(streamBreakTotalKey, stats[streamBreakTotalKey]),
+		zap.Int64(streamRetryTotalKey, stats[streamRetryTotalKey]),
+		zap.Int64(streamBreakGiveupTotalKey, stats[streamBreakGiveupTotalKey]),
+	}
 }
 
 // isStreamReadError 判定错误是否属于 SSE 断流（连接被上游/代理掐断，或帧读取、解析中断）。

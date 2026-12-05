@@ -312,6 +312,18 @@ func (p *AccountPool) Stats() map[string]int {
 // "换下一个账号"仍会选中它，多轮 attempt 纯烧预算与时延。
 // 池未初始化、桶为空或装载失败 → false（调用方按"没有其它账号"保守处理）。
 func (p *AccountPool) HasOtherAccount(ctx context.Context, provider string, excludeID uint64) bool {
+	return p.HasOtherAccountWhere(ctx, provider, excludeID, nil)
+}
+
+// HasOtherAccountWhere 是 HasOtherAccount 的谓词版本：除 excludeID 外，还要求账号满足 predicate。
+//
+// 桶只按 status / 冷却 / 配额过滤，不含调度侧的任务级判定（OAuth / Codex 路由约束、
+// 进程内 MarkSuspect 等），所以单看桶会"偏乐观"：返回 true 时下一轮 pick 仍可能失败，
+// 白烧一轮预算。这类任务级约束由调用方以 predicate 传入，与 pickAccountForTask 的
+// predicate 保持一致即可。
+// predicate == nil 时等价于 HasOtherAccount；acc == nil 与 acc.ID == excludeID 一律跳过。
+// 池未初始化、桶为空或装载失败 → false（调用方按"没有其它账号"保守处理）。
+func (p *AccountPool) HasOtherAccountWhere(ctx context.Context, provider string, excludeID uint64, predicate func(*model.Account) bool) bool {
 	if p == nil {
 		return false
 	}
@@ -320,9 +332,13 @@ func (p *AccountPool) HasOtherAccount(ctx context.Context, provider string, excl
 		return false
 	}
 	for _, acc := range b.items {
-		if acc != nil && acc.ID != excludeID {
-			return true
+		if acc == nil || acc.ID == excludeID {
+			continue
 		}
+		if predicate != nil && !predicate(acc) {
+			continue
+		}
+		return true
 	}
 	return false
 }
