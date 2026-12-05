@@ -305,6 +305,28 @@ func (p *AccountPool) Stats() map[string]int {
 	return out
 }
 
+// HasOtherAccount 报告 provider 池中除 excludeID 外是否还有可用账号（走缓存桶，不查库）。
+//
+// 桶内容由 repo.AvailableByProvider 装载，已经过滤过可用性（status / 冷却 / 配额），
+// 所以这里只做 ID 排除。用途：断流终态判断外层换账号是否有意义——池里只剩当前账号时，
+// "换下一个账号"仍会选中它，多轮 attempt 纯烧预算与时延。
+// 池未初始化、桶为空或装载失败 → false（调用方按"没有其它账号"保守处理）。
+func (p *AccountPool) HasOtherAccount(ctx context.Context, provider string, excludeID uint64) bool {
+	if p == nil {
+		return false
+	}
+	b, err := p.getBucket(ctx, provider)
+	if err != nil || b == nil {
+		return false
+	}
+	for _, acc := range b.items {
+		if acc != nil && acc.ID != excludeID {
+			return true
+		}
+	}
+	return false
+}
+
 // === internal ===
 
 func (p *AccountPool) getBucket(ctx context.Context, provider string) (*providerBucket, error) {

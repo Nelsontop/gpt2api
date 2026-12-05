@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -93,6 +94,15 @@ func (s *ChatGPTCFRefreshService) refreshOnce(parent context.Context) {
 		s.recordError(ctx, "flaresolverr returned no cf cookies")
 		return
 	}
+	// chatgpt.com 现在只下发 __cf_bm、不再下发 cf_clearance，此时 state.CFClearance 为空。
+	// 这种情况是"未解出"，不是"成功但值为空"：既不能写盘把已有的非空 clearance 清掉，
+	// 也不能把 last_error 清空，否则线上会以为 CF 已经刷新成功。
+	merged, mergeErr := mergeCFState(readChatGPTCFStateUncached(), *state)
+	if mergeErr != nil {
+		s.recordNoClearance(ctx, mergeErr.Error(), merged)
+		return
+	}
+	state = &merged
 	if err := writeChatGPTCFState(state); err != nil {
 		s.recordError(ctx, fmt.Sprintf("write state: %v", err))
 		return
@@ -200,6 +210,38 @@ func (s *ChatGPTCFRefreshService) recordError(ctx context.Context, msg string) {
 	}, 0)
 }
 
+// recordNoClearance 记录"本次没解出 cf_clearance"。只写 last_error，不写盘、不动已有 clearance。
+func (s *ChatGPTCFRefreshService) recordNoClearance(ctx context.Context, reason string, merged chatgptCFState) {
+	logger.L().Warn("chatgpt cf refresh returned no cf_clearance",
+		zap.String("error", reason),
+		zap.Bool("has_clearance", false),
+		zap.Bool("kept_previous_clearance", merged.CFClearance != ""),
+	)
+	_ = s.cfg.UpsertMany(ctx, map[string]any{
+		SettingChatGPTCFLastError: reason,
+	}, 0)
+}
+
+var errCFNoClearance = errors.New("flaresolverr returned no cf_clearance (challenge not detected)")
+
+// mergeCFState 合并新旧 CF 状态。
+// 新的 cf_clearance 为空视为"本次未解出"：保留旧的非空 clearance，
+// 以及与之绑定的 cookies / proxy_url（clearance 绑定解挑战时的出口 IP，混用会让 Cookie 头失效），
+// 其余字段使用新值，并返回 errCFNoClearance 让调用方写 last_error 而不是走成功路径。
+func mergeCFState(old, new chatgptCFState) (chatgptCFState, error) {
+	merged := new
+	if strings.TrimSpace(new.CFClearance) != "" {
+		return merged, nil
+	}
+	if strings.TrimSpace(old.CFClearance) == "" {
+		return merged, errCFNoClearance
+	}
+	merged.CFClearance = old.CFClearance
+	merged.Cookies = old.Cookies
+	merged.ProxyURL = old.ProxyURL
+	return merged, errCFNoClearance
+}
+
 func chatgptCFStatePath() string {
 	if v := strings.TrimSpace(os.Getenv("KLEIN_CHATGPT_CF_STATE_PATH")); v != "" {
 		return v
@@ -239,12 +281,17 @@ func ReadChatGPTCFState() chatgptCFState {
 		return chatgptCFCache.state
 	}
 	chatgptCFCache.loaded = time.Now()
-	chatgptCFCache.state = chatgptCFState{}
-	path := chatgptCFStatePath()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return chatgptCFCache.state
-	}
-	_ = json.Unmarshal(raw, &chatgptCFCache.state)
+	chatgptCFCache.state = readChatGPTCFStateUncached()
 	return chatgptCFCache.state
+}
+
+// readChatGPTCFStateUncached 绕过 30s 缓存直接读状态文件（刷新服务自己合并新旧值时用）。
+func readChatGPTCFStateUncached() chatgptCFState {
+	var st chatgptCFState
+	raw, err := os.ReadFile(chatgptCFStatePath())
+	if err != nil {
+		return st
+	}
+	_ = json.Unmarshal(raw, &st)
+	return st
 }
