@@ -7,6 +7,13 @@
 # build
 /bin/
 /dist/
+# 手工 go build 产物（易落在 backend 根目录，体积 20MB+，勿入库）
+/admin
+/worker
+/cftest
+
+# 运行时数据（生成图、CF 状态、账号备份 SQL，可达数 GB）
+/storage/
 
 # logs
 /logs/
