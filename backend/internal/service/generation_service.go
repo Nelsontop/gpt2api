@@ -48,13 +48,14 @@ type GenerationService struct {
 	aes       *crypto.AESGCM // 用于解密 account.credential_enc
 	proxySvc  *ProxyService
 	cfg       *SystemConfigService
+	alerter   *GenerationAlerter
 }
 
 // PriceFunc 模型计费：返回单次成本（点 *100）。
 type PriceFunc func(modelCode string, kind provider.Kind, params map[string]any) int64
 
 // NewGenerationService 构造。aes 必须非空（账号凭证加密强制）。
-func NewGenerationService(db *gorm.DB, r *repo.GenerationRepo, pool *AccountPool, billing *BillingService, providers map[string]provider.Provider, priceFn PriceFunc, aes *crypto.AESGCM, proxySvc *ProxyService, cfg *SystemConfigService) *GenerationService {
+func NewGenerationService(db *gorm.DB, r *repo.GenerationRepo, pool *AccountPool, billing *BillingService, providers map[string]provider.Provider, priceFn PriceFunc, aes *crypto.AESGCM, proxySvc *ProxyService, cfg *SystemConfigService, alerter *GenerationAlerter) *GenerationService {
 	return &GenerationService{
 		db:        db,
 		repo:      r,
@@ -65,6 +66,7 @@ func NewGenerationService(db *gorm.DB, r *repo.GenerationRepo, pool *AccountPool
 		aes:       aes,
 		proxySvc:  proxySvc,
 		cfg:       cfg,
+		alerter:   alerter,
 	}
 }
 
@@ -207,6 +209,7 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		retryDelay = s.cfg.RetryBaseDelay(ctx)
 	}
 	var acc *model.Account
+	var lastAcc *model.Account
 	var res *provider.Result
 	var lastErr error
 	releaseAcc := func(a *model.Account) {
@@ -219,13 +222,18 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		if err != nil {
 			diag := s.accountPickDiagnostic(ctx, t.Provider, t)
 			if lastErr != nil {
-				s.failTask(ctx, t, fmt.Sprintf("provider call: %v; retry选账号失败: %s", lastErr, diag))
+				reason := fmt.Sprintf("provider call: %v; retry选账号失败: %s", lastErr, diag)
+				s.alertGenerationFailure(lastAcc, reason)
+				s.failTask(ctx, t, reason)
 			} else {
-				s.failTask(ctx, t, fmt.Sprintf("pick account: %v; %s", err, diag))
+				reason := fmt.Sprintf("pick account: %v; %s", err, diag)
+				s.alertNoAvailableAccount(t.Provider, reason)
+				s.failTask(ctx, t, reason)
 			}
 			return
 		}
 		acc = picked
+		lastAcc = picked
 		if err := s.repo.SetRunning(ctx, t.TaskID, acc.ID); err != nil {
 			log.Warn("set running failed", zap.Error(err))
 		}
@@ -273,11 +281,13 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 					s.markProviderFailed(ctx, acc, derr.Error(), 30*time.Minute)
 				}
 				// releaseAcc 已改为 defer s.pool.ReleaseConcurrent(acc.ID)
-				acc = nil
 				if !retryableProviderError(derr) {
+					s.alertGenerationFailure(acc, fmt.Sprintf("provider call: %v", derr))
+					acc = nil
 					s.failTask(ctx, t, fmt.Sprintf("provider call: %v", derr))
 					return
 				}
+				acc = nil
 				if !isGPTAuth401Error(derr) {
 					sleepBeforeRetry(ctx, retryDelay, attempt)
 				}
@@ -286,30 +296,71 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 			provReq.Credential = cred
 		}
 
-		rctx, cancel := context.WithTimeout(ctx, timeout)
-		out, err := prov.Generate(rctx, provReq)
-		cancel()
+		// 断流（stream read / stream decode）是链路抖动，不是账号故障：
+		// 实测签名是 status_code=0 + 纯读错误（stream read: unexpected EOF），即 HTTP 200 头已拿到、
+		// 正文被上游/代理中途掐断；同一 token 同代理下 Go crypto/tls、仓库 uTLS、curl(OpenSSL)
+		// 三条栈都能 200，chatgpt web.conversation 近 7 天 28 次仅 1 次报错 → 单次抖动而非拦截。
+		// 因此同账号最多再试 streamRetryMax 次（共 3 次尝试），每次都是新的请求与连接。
+		var out *provider.Result
+		for streamAttempt := 1; ; streamAttempt++ {
+			rctx, cancel := context.WithTimeout(ctx, timeout)
+			out, err = prov.Generate(rctx, provReq)
+			cancel()
+			if err == nil || !isStreamReadError(err) || !streamRetryAllowed(streamAttempt) {
+				break
+			}
+			log.Warn("provider stream broken, retrying same account",
+				zap.Int("attempt", attempt),
+				zap.Int("stream_attempt", streamAttempt),
+				zap.Uint64("account_id", picked.ID),
+				zap.Error(err),
+			)
+		}
 		if err == nil {
 			res = out
 			break
 		}
 		lastErr = err
-		s.pool.MarkSuspect(acc.ID, acc.Weight)
-		if isGPTAuth401Error(err) {
+		// 账号记账交给纯函数判定（见 decideAccountFailure）：
+		// 断流只记 last_error，绝不 MarkSuspect / 进冷却——单账号池下 suspect + 默认 10 分钟冷却
+		// 等于把唯一账号熔断，后续任务在 pick account 阶段全部失败（雪崩）。
+		// 其它错误（401 / 429 / moderation / 风控 403 等）保持既有语义不变。
+		decision := decideAccountFailure(t.Provider, err)
+		if decision.Suspect {
+			s.pool.MarkSuspect(acc.ID, acc.Weight)
+		}
+		switch decision.Action {
+		case accountFailureActionTransient:
 			s.pool.MarkTransientFailed(ctx, acc.ID, err.Error())
-		} else if isUsageLimitReachedError(err) {
+		case accountFailureActionQuota:
 			s.markProviderQuotaLimited(ctx, acc, err.Error(), usageLimitResetAt(err))
-		} else if isTransientProviderPathError(t.Provider, err) {
-			s.pool.MarkTransientFailed(ctx, acc.ID, err.Error())
-		} else {
+		case accountFailureActionFatal:
 			cooldown := providerCooldown(err)
 			s.markProviderFailed(ctx, acc, err.Error(), cooldown)
 		}
 		releaseAcc(acc)
-		acc = nil
 		if !retryableProviderError(err) {
+			s.alertGenerationFailure(acc, fmt.Sprintf("provider call: %v", err))
+			acc = nil
 			s.failTask(ctx, t, fmt.Sprintf("provider call: %v", err))
 			return
+		}
+		acc = nil
+		// 断流终态：内层同账号重试已用完（isStreamReadError 为真）。若池中除当前账号外
+		// 没有其它可用账号，外层"换下一个账号"仍会选中同一个账号——maxAttempts=3 × 内层 3 次
+		// 最坏 9 次上游调用，纯烧预算与时长。此时直接以当前错误收尾，剩余 attempt 不再消耗。
+		// 其它错误（401/429/5xx/moderation 等）不进入该分支，轮换语义保持不变。
+		if isStreamReadError(err) {
+			hasOther := s.pool.HasOtherAccount(ctx, t.Provider, picked.ID)
+			if shouldAbortRotationOnStream(err, hasOther) {
+				log.Warn("provider stream broken and no other account available, stop rotation",
+					zap.Int("attempt", attempt),
+					zap.Int("max_attempts", maxAttempts),
+					zap.Uint64("account_id", picked.ID),
+					zap.Error(err),
+				)
+				break
+			}
 		}
 		log.Warn("provider retrying with next account", zap.Int("attempt", attempt), zap.Uint64("account_id", picked.ID), zap.Error(err))
 		if !isGPTAuth401Error(err) {
@@ -319,11 +370,12 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 	if res == nil {
 		releaseAcc(acc)
 		diag := s.accountPickDiagnostic(ctx, t.Provider, t)
+		reason := fmt.Sprintf("provider call failed: %s", diag)
 		if lastErr != nil {
-			s.failTask(ctx, t, fmt.Sprintf("provider call: %v; retry选账号失败: %s", lastErr, diag))
-		} else {
-			s.failTask(ctx, t, fmt.Sprintf("provider call failed: %s", diag))
+			reason = fmt.Sprintf("provider call: %v; retry选账号失败: %s", lastErr, diag)
 		}
+		s.alertGenerationFailure(lastAcc, reason)
+		s.failTask(ctx, t, reason)
 		return
 	}
 	releaseAcc(acc)
@@ -360,12 +412,14 @@ func (s *GenerationService) runTask(ctx context.Context, t *model.GenerationTask
 		results = append(results, gr)
 	}
 	if err := s.cacheResultAssets(ctx, t, acc, results); err != nil {
+		s.alertGenerationFailure(acc, fmt.Sprintf("cache result asset: %v", err))
 		s.failTask(ctx, t, fmt.Sprintf("cache result asset: %v", err))
 		return
 	}
 
 	if err := s.repo.SetSucceeded(ctx, t.TaskID, results); err != nil {
 		log.Error("set succeeded failed", zap.Error(err))
+		s.alertGenerationFailure(acc, fmt.Sprintf("set succeeded: %v", err))
 		s.failTask(ctx, t, fmt.Sprintf("set succeeded: %v", err))
 		return
 	}
@@ -465,6 +519,9 @@ func (s *GenerationService) pickAccountForTask(ctx context.Context, t *model.Gen
 			return false
 		}
 		if acc.AccessTokenExpiresAt != nil && time.Now().UTC().After(*acc.AccessTokenExpiresAt) {
+			return false
+		}
+		if acc.IsImageQuotaExhausted() {
 			return false
 		}
 		return true
@@ -1198,6 +1255,18 @@ func extractCookieValue(cookie, name string) string {
 	return ""
 }
 
+func (s *GenerationService) alertGenerationFailure(acc *model.Account, reason string) {
+	if s.alerter != nil {
+		s.alerter.AlertGenerationFailure(acc, reason)
+	}
+}
+
+func (s *GenerationService) alertNoAvailableAccount(providerName, reason string) {
+	if s.alerter != nil {
+		s.alerter.AlertNoAvailableAccount(providerName, reason)
+	}
+}
+
 func (s *GenerationService) failTask(ctx context.Context, t *model.GenerationTask, reason string) {
 	displayReason := userFacingGenerationError(reason)
 	if err := s.repo.SetFailed(ctx, t.TaskID, displayReason); err != nil {
@@ -1288,11 +1357,17 @@ func retryableProviderError(err error) bool {
 	if err == nil {
 		return false
 	}
+	msg := strings.ToLower(err.Error())
+
+	// SSE stream 中途断开是传输/账号级问题，即使底层是 context 取消也允许重试
+	if isStreamReadError(err) {
+		return true
+	}
+
 	// context 取消/超时不是账号级问题，不可重试
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "context canceled") || strings.Contains(msg, "context deadline exceeded") {
 		return false
 	}
@@ -1312,7 +1387,100 @@ func retryableProviderError(err error) bool {
 		strings.Contains(msg, "invalidated oauth token") ||
 		strings.Contains(msg, "invalid argument") ||
 		strings.Contains(msg, "returned 0 image") ||
-		strings.Contains(msg, "http 5") // 5xx
+		strings.Contains(msg, "http 5") || // 5xx
+		strings.Contains(msg, "curltransport: exit status 35") // SSL connect error
+}
+
+// isStreamReadError 判定错误是否属于 SSE 断流（连接被上游/代理掐断，或帧读取、解析中断）。
+// 这是"错误形态"的分类：调用方同账号最多再重试 streamRetryMax 次；
+// 是否升级成账号故障由 streamErrorIsTransient / decideAccountFailure 另行判定（默认不升级）。
+func isStreamReadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "stream read") || strings.Contains(msg, "stream decode")
+}
+
+// streamRetryMax 是同账号断流重试次数上限：首发 + streamRetryMax 次重试 = 最多 3 次尝试。
+const streamRetryMax = 2
+
+// streamRetryAllowed 判定第 streamAttempt 次尝试之后是否还允许继续同账号重试。
+// 纯函数：把"共 3 次尝试"这条重试预算锁进单测，不影响生产语义。
+func streamRetryAllowed(streamAttempt int) bool {
+	return streamAttempt <= streamRetryMax
+}
+
+// shouldAbortRotationOnStream 判定断流终态是否应当停止外层账号轮换。
+// 仅当错误是断流（内层同账号重试已用完）且池中没有其它可用账号时成立：
+// 此时外层"换下一个账号"仍会选中同一个账号，继续轮换只是重复消耗上游调用预算。
+// 非断流错误（401/429/5xx/moderation 等）一律返回 false，保持既有轮换语义。
+func shouldAbortRotationOnStream(err error, hasOtherAccount bool) bool {
+	return isStreamReadError(err) && !hasOtherAccount
+}
+
+// streamErrorIsTransient 判定断流是否只算"链路抖动"（不升级为账号故障）。
+// 证据：线上失败签名是 status_code=0 + 纯读错误（stream read: unexpected EOF），
+// 说明 HTTP 200 响应头已经拿到、正文被上游或代理中途掐断；同一 token、同一代理下
+// Go crypto/tls / 仓库 uTLS / curl(OpenSSL) 三条栈都 200，且 chatgpt web.conversation
+// 近 7 天 28 次仅 1 次报错 —— 单次链路抖动，不是账号或指纹被拦。
+// 单账号池下把断流当账号故障（MarkSuspect + 默认 10 分钟冷却）会让一次抖动熔断整池，
+// 之后请求全部在 pick account 阶段失败，因此这类错误只记 last_error。
+func streamErrorIsTransient(err error) bool {
+	return isStreamReadError(err)
+}
+
+// accountFailureAction 是一次 provider 失败在账号上的记账动作。
+type accountFailureAction int
+
+const (
+	// accountFailureActionNone 账号无责，不做账号级记账（用户提示触发上游内容安全拦截）。
+	accountFailureActionNone accountFailureAction = iota
+	// accountFailureActionTransient 链路抖动/可自愈：只记录 last_error。
+	accountFailureActionTransient
+	// accountFailureActionQuota 用量受限：按 reset 时间进入冷却。
+	accountFailureActionQuota
+	// accountFailureActionFatal 账号级故障：MarkSuspect + 按 providerCooldown 冷却。
+	accountFailureActionFatal
+)
+
+// accountFailureDecision 是"一次 provider 失败怎么记到账号上"的判定结果。
+// 抽成纯函数是为了让"断流走 transient、其它错误维持原语义"这条分支能被单测直接锁定，
+// 不必为了可测去改动生产语义（判定过程不依赖 repo / pool / cfg）。
+type accountFailureDecision struct {
+	// Suspect 是否调用 pool.MarkSuspect。断流为 false：链路抖动不升级成账号疑似故障。
+	Suspect bool
+	Action  accountFailureAction
+}
+
+// decideAccountFailure 把 provider 错误分类成账号记账动作。语义基线：
+//   - 断流（stream read / stream decode）：{Suspect:false, Transient} —— 只记 last_error，不熔断。
+//   - 用户提示触发上游内容安全拦截：{Suspect:true, None} —— 账号无责，不冷却。
+//   - GPT 401 / gpt web 风控 403：{Suspect:true, Transient}。
+//   - usage_limit_reached：{Suspect:true, Quota}。
+//   - 其它（429 / 5xx / 未分类）：{Suspect:true, Fatal}，冷却时长由 providerCooldown 决定。
+func decideAccountFailure(prov string, err error) accountFailureDecision {
+	if err == nil {
+		// 生产路径只在 err != nil 时调用；这里给出无副作用结果，避免纯函数被误用时 panic。
+		return accountFailureDecision{Suspect: false, Action: accountFailureActionNone}
+	}
+	if streamErrorIsTransient(err) {
+		return accountFailureDecision{Suspect: false, Action: accountFailureActionTransient}
+	}
+	// 其余错误保持既有语义：先 MarkSuspect，再按类型决定是否冷却。
+	if provider.IsGPTSafetyModeration(err.Error()) {
+		return accountFailureDecision{Suspect: true, Action: accountFailureActionNone}
+	}
+	switch {
+	case isGPTAuth401Error(err):
+		return accountFailureDecision{Suspect: true, Action: accountFailureActionTransient}
+	case isUsageLimitReachedError(err):
+		return accountFailureDecision{Suspect: true, Action: accountFailureActionQuota}
+	case isTransientProviderPathError(prov, err):
+		return accountFailureDecision{Suspect: true, Action: accountFailureActionTransient}
+	default:
+		return accountFailureDecision{Suspect: true, Action: accountFailureActionFatal}
+	}
 }
 
 func isTransientProviderPathError(provider string, err error) bool {
@@ -1417,6 +1585,11 @@ func providerCooldown(err error) time.Duration {
 }
 
 func userFacingGenerationError(reason string) string {
+	// GPT 内容安全拦截：原样透传上游文案（如"非常抱歉，该提示可能违反了..."），
+	// 而不是替换成笼统的失败提示，用户才知道要修改提示语。
+	if provider.IsGPTSafetyModeration(reason) {
+		return provider.GPTSafetyModerationMessage(reason)
+	}
 	msg := strings.ToLower(reason)
 	switch {
 	case isGPTAuth401Error(errors.New(reason)):

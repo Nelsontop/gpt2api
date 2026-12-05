@@ -53,7 +53,7 @@ func MountAPI(r *gin.Engine, deps *bootstrap.Deps) {
 	pool := service.NewAccountPool(accountRepo, sysCfgSvc, 30*time.Second)
 	accountAdminSvc := service.NewAccountAdminService(accountRepo, pool, deps.AES)
 	providers := factory.Build()
-	genSvc := service.NewGenerationService(deps.DB, genRepo, pool, billingSvc, providers, service.ConfigPriceFn(sysCfgSvc), deps.AES, proxySvc, sysCfgSvc)
+	genSvc := service.NewGenerationService(deps.DB, genRepo, pool, billingSvc, providers, service.ConfigPriceFn(sysCfgSvc), deps.AES, proxySvc, sysCfgSvc, service.NewGenerationAlerter(deps.Cfg.Alert.WechatPushURL, deps.Redis))
 	chatSvc := service.NewChatService(deps.DB, genRepo, pool, billingSvc, sysCfgSvc, deps.AES, proxySvc)
 
 	authH := handler.NewAuthHandler(authSvc, userSvc)

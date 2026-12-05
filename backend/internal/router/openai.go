@@ -51,7 +51,7 @@ func MountOpenAI(r *gin.Engine, deps *bootstrap.Deps) {
 	proxySvc := service.NewProxyService(proxyRepo, deps.AES)
 	pool := service.NewAccountPool(accountRepo, sysCfgSvc, 30*time.Second)
 	providers := factory.Build()
-	genSvc := service.NewGenerationService(deps.DB, genRepo, pool, billingSvc, providers, service.ConfigPriceFn(sysCfgSvc), deps.AES, proxySvc, sysCfgSvc)
+	genSvc := service.NewGenerationService(deps.DB, genRepo, pool, billingSvc, providers, service.ConfigPriceFn(sysCfgSvc), deps.AES, proxySvc, sysCfgSvc, service.NewGenerationAlerter(deps.Cfg.Alert.WechatPushURL, deps.Redis))
 	chatSvc := service.NewChatService(deps.DB, genRepo, pool, billingSvc, sysCfgSvc, deps.AES, proxySvc)
 	openaiH := handler.NewOpenAIHandler(genSvc, chatSvc, genRepo)
 

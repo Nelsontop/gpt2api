@@ -26,6 +26,7 @@ type Config struct {
 	Provider  Provider  `mapstructure:"provider"`
 	Billing   Billing   `mapstructure:"billing"`
 	CDN       CDN       `mapstructure:"cdn"`
+	Alert     Alert     `mapstructure:"alert"`
 	AESKey    string    `mapstructure:"-"` // 来自环境变量
 }
 
@@ -112,6 +113,10 @@ type CDN struct {
 	Base string `mapstructure:"base"`
 }
 
+type Alert struct {
+	WechatPushURL string `mapstructure:"wechat_push_url"`
+}
+
 var (
 	cfg     *Config
 	once    sync.Once
@@ -192,6 +197,7 @@ func loadInternal() (*Config, error) {
 	mapEnv(&out.Provider.GrokBase, "KLEIN_GROK_BASE")
 	mapEnv(&out.Logger.Dir, "KLEIN_LOG_DIR")
 	mapEnv(&out.Logger.Level, "KLEIN_LOG_LEVEL")
+	mapEnv(&out.Alert.WechatPushURL, "KLEIN_ALERT_WECHAT_PUSH_URL")
 
 	if origins := os.Getenv("KLEIN_CORS_ORIGINS"); origins != "" {
 		out.CORS.Origins = splitAndTrim(origins, ",")
