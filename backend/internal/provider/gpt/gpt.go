@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,7 +39,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/kleinai/backend/internal/provider"
 	"github.com/kleinai/backend/pkg/curltransport"
+	"github.com/kleinai/backend/pkg/logger"
 	"github.com/kleinai/backend/pkg/outbound"
+	"go.uber.org/zap"
 	"golang.org/x/crypto/sha3"
 )
 
@@ -717,9 +720,39 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 					continue
 				}
 				mime := mimeForImageFormat(out.OutputFormat)
+				providerSize := strings.TrimSpace(out.Size)
 				assetWidth, assetHeight := width, height
-				if out.Size != "" {
-					assetWidth, assetHeight = parseSize(out.Size)
+				if providerSize != "" {
+					assetWidth, assetHeight = parseSize(providerSize)
+				}
+				// 事实可见：上游回报尺寸与请求尺寸不一致时留痕。
+				// 只记录事实，不拒绝、不重试、不二次缩放；资产仍以上游尺寸入库，保持既有语义。
+				if sizeMismatch(size, providerSize) {
+					logger.FromCtx(ctx).Warn("codex.size_mismatch",
+						zap.String("requested_size", size),
+						zap.String("provider_size", providerSize),
+						zap.String("tool_model", toolModel),
+						zap.String("main_model", mainModel),
+						zap.String("action", action),
+					)
+					logUpstream(ctx, req, provider.UpstreamLogEntry{
+						Provider:        "gpt",
+						Stage:           "codex.size_mismatch",
+						Method:          "POST",
+						URL:             url,
+						ResponseExcerpt: providerSize,
+						Meta: map[string]any{
+							"requested_size": size,
+							"provider_size":  providerSize,
+							"tool_model":     toolModel,
+							"main_model":     mainModel,
+							"model":          modelCode,
+							"action":         action,
+							"asset_index":    len(assets) + 1,
+							"asset_width":    assetWidth,
+							"asset_height":   assetHeight,
+						},
+					})
 				}
 				assetURL := imageURL
 				if assetURL == "" {
@@ -730,7 +763,13 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 					Width:  assetWidth,
 					Height: assetHeight,
 					Mime:   mime,
-					Meta:   map[string]any{"revised_prompt": out.RevisedPrompt, "provider_action": action, "size": size},
+					Meta: map[string]any{
+						"revised_prompt":  out.RevisedPrompt,
+						"provider_action": action,
+						"size":            size, // 保留原有语义：请求尺寸字符串
+						"requested_size":  size,
+						"provider_size":   providerSize, // 上游未回报时为空串
+					},
 				})
 				logUpstream(ctx, req, provider.UpstreamLogEntry{
 					Provider:        "gpt",
@@ -740,12 +779,14 @@ func (p *Provider) generateImage2(ctx context.Context, req *provider.Request) (*
 					RequestExcerpt:  snippet(payload, 600),
 					ResponseExcerpt: assetURL,
 					Meta: map[string]any{
-						"model":       modelCode,
-						"size":        size,
-						"count":       count,
-						"tool_model":  toolModel,
-						"action":      action,
-						"asset_index": len(assets),
+						"model":          modelCode,
+						"size":           size,
+						"requested_size": size,
+						"provider_size":  providerSize,
+						"count":          count,
+						"tool_model":     toolModel,
+						"action":         action,
+						"asset_index":    len(assets),
 					},
 				})
 				if len(assets) >= count {
@@ -1477,6 +1518,8 @@ func (p *Provider) httpClient(proxyURL string) (*http.Client, error) {
 	if cf.CFClearance != "" && cf.ProxyURL == proxyURL {
 		// 有 cf_clearance 时用 curl transport：Go/uTLS 的 JA4 TLS 指纹都被 CF 拦截(403)，
 		// 只有 curl (OpenSSL 3.5.6) 的 TLS 指纹能通过 CF。
+		// 注意：这不是"chatgpt.com 必须走 curl"——实测 Go crypto/tls、仓库 uTLS、curl(OpenSSL)
+		// 三条栈在同一 token/代理下都能拿到 200，chatgpt.com 不做无条件 curl 强制。
 		return curltransport.NewClient(proxyURL, defaultTimeout), nil
 	}
 	return outbound.NewClient(outbound.Options{
@@ -2499,6 +2542,45 @@ func parseSize(size string) (int, int) {
 		h = 1024
 	}
 	return w, h
+}
+
+// strictParseSize 严格解析 "WxH"，不套用 parseSize 的 1024 兜底值，
+// 因此可以区分"上游没回报/回报非法"和"真实尺寸"。
+// 容忍首尾空白、分隔符两侧空白，以及 x / X / × 三种分隔符。
+func strictParseSize(size string) (int, int, bool) {
+	s := strings.TrimSpace(size)
+	if s == "" {
+		return 0, 0, false
+	}
+	s = strings.NewReplacer("×", "x", "X", "x").Replace(s)
+	parts := strings.SplitN(s, "x", 2)
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	w, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil || w <= 0 {
+		return 0, 0, false
+	}
+	h, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil || h <= 0 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+// sizeMismatch 判断上游回报的尺寸与请求尺寸是否不一致。
+// 只做判断，不改变落库行为（资产尺寸仍以上游回报为准）。
+// 任一为空、空白或无法解析 → false（无从判定，不误报）；宽高任一不同 → true。
+func sizeMismatch(requested, providerSize string) bool {
+	reqW, reqH, ok := strictParseSize(requested)
+	if !ok {
+		return false
+	}
+	provW, provH, ok := strictParseSize(providerSize)
+	if !ok {
+		return false
+	}
+	return reqW != provW || reqH != provH
 }
 
 func snippet(b []byte, n int) string {
