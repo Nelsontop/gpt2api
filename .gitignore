@@ -54,3 +54,6 @@ Thumbs.db
 
 # 大图素材原档（按需）
 /assets/raw/
+
+# Claude Code 本地配置（空目录/本地规则，不入仓）
+.claude/
