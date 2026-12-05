@@ -461,7 +461,7 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 				})
 			}
 			for _, u := range urls {
-				dataURL, mime, err := p.webDownloadAsDataURL(ctx, client, base, fp, req.Credential, u)
+				img, err := p.webDownloadAsDataURL(ctx, client, base, fp, req.Credential, u)
 				if err != nil {
 					errText := fmt.Sprintf("%s: %v", sanitizeDiagURL(u), err)
 					before := len(downloadErrs)
@@ -471,19 +471,64 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 					}
 					continue
 				}
+				// 真实像素优先；解码失败（0）才回落请求尺寸，避免把请求值当事实。
+				assetWidth, assetHeight := width, height
+				providerSize := ""
+				if img.Width > 0 && img.Height > 0 {
+					assetWidth, assetHeight = img.Width, img.Height
+					providerSize = fmt.Sprintf("%dx%d", img.Width, img.Height)
+				}
+				if sizeMismatch(size, providerSize) {
+					logger.FromCtx(ctx).Warn("web.size_mismatch",
+						zap.String("requested_size", size),
+						zap.String("provider_size", providerSize),
+						zap.String("web_model", webModel),
+						zap.String("ratio", ratio),
+					)
+					logUpstream(ctx, req, provider.UpstreamLogEntry{
+						Provider:        "gpt",
+						Stage:           "web.size_mismatch",
+						Method:          "GET",
+						URL:             sanitizeDiagURL(u),
+						ResponseExcerpt: providerSize,
+						Meta: map[string]any{
+							"requested_size": size,
+							"provider_size":  providerSize,
+							"ratio":          ratio,
+							"web_model":      webModel,
+							"asset_width":    assetWidth,
+							"asset_height":   assetHeight,
+						},
+					})
+				}
 				logUpstream(ctx, req, provider.UpstreamLogEntry{
 					Provider: "gpt",
 					Stage:    "web.download",
 					Method:   "GET",
 					URL:      sanitizeDiagURL(u),
-					Meta:     map[string]any{"mime": mime, "poll_count": pollCount},
+					Meta: map[string]any{
+						"mime":           img.Mime,
+						"poll_count":     pollCount,
+						"requested_size": size,
+						"provider_size":  providerSize,
+					},
 				})
+				// Meta["size"] 不再硬编码 1K：优先真实 tier（用户档位），否则用实际像素串。
+				sizeLabel := webSizeLabel(
+					strParam(req.Params, "resolution", strParam(req.Params, "size_tier", "")),
+					size, providerSize)
 				assets = append(assets, provider.Asset{
-					URL:    dataURL,
-					Width:  width,
-					Height: height,
-					Mime:   mime,
-					Meta:   map[string]any{"provider_route": "chatgpt_web", "size": "1K", "ratio": ratio},
+					URL:    img.DataURL,
+					Width:  assetWidth,
+					Height: assetHeight,
+					Mime:   img.Mime,
+					Meta: map[string]any{
+						"provider_route": "chatgpt_web",
+						"size":           sizeLabel,
+						"requested_size": size,
+						"provider_size":  providerSize,
+						"ratio":          ratio,
+					},
 				})
 				if len(assets) >= count {
 					break
@@ -1358,14 +1403,49 @@ func (p *Provider) webDownloadURL(ctx context.Context, client *http.Client, base
 	return ""
 }
 
-func (p *Provider) webDownloadAsDataURL(ctx context.Context, client *http.Client, base string, fp webFP, token, rawURL string) (string, string, error) {
+// webDownloadedImage 是 web 通路下载到的生成图：除了 data URL 与 MIME，
+// 还带回一次 image.DecodeConfig 量到的真实像素尺寸（解码失败时为 0）。
+// 之所以要带尺寸：web 侧响应只给 file_id/URL，不带像素信息，若不实测就只能
+// 把请求尺寸当成事实写进资产（历史 bug：选 2K 落库仍是请求值、Meta 硬编码 1K）。
+type webDownloadedImage struct {
+	DataURL string
+	Mime    string
+	Width   int
+	Height  int
+}
+
+// decodeImageSize 从图片字节里读出真实像素尺寸；解码失败返回 (0, 0)，
+// 调用方据此回落请求尺寸，而不是把请求值当成事实。
+func decodeImageSize(data []byte) (int, int) {
+	if len(data) == 0 {
+		return 0, 0
+	}
+	if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+		return cfg.Width, cfg.Height
+	}
+	return 0, 0
+}
+
+// webSizeLabel 决定资产 Meta["size"] 的取值：优先用户选择的档位（1K/2K/4K），
+// 其次实测像素串，最后回落请求尺寸串。历史上的硬编码 "1K" 即由此取代。
+func webSizeLabel(tier, requestedSize, providerSize string) string {
+	if v := strings.ToUpper(strings.TrimSpace(tier)); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(providerSize); v != "" {
+		return v
+	}
+	return strings.TrimSpace(requestedSize)
+}
+
+func (p *Provider) webDownloadAsDataURL(ctx context.Context, client *http.Client, base string, fp webFP, token, rawURL string) (webDownloadedImage, error) {
 	downloadURL := rawURL
 	if strings.HasPrefix(downloadURL, "/") {
 		downloadURL = strings.TrimRight(base, "/") + downloadURL
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return "", "", err
+		return webDownloadedImage{}, err
 	}
 	if shouldUseWebDownloadHeaders(base, downloadURL) {
 		targetPath := "/"
@@ -1379,18 +1459,18 @@ func (p *Provider) webDownloadAsDataURL(ctx context.Context, client *http.Client
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return "", "", err
+		return webDownloadedImage{}, err
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", "", err
+		return webDownloadedImage{}, err
 	}
 	if resp.StatusCode >= 400 {
-		return "", "", fmt.Errorf("download image %d: %s", resp.StatusCode, snippet(data, 160))
+		return webDownloadedImage{}, fmt.Errorf("download image %d: %s", resp.StatusCode, snippet(data, 160))
 	}
 	if len(data) == 0 {
-		return "", "", fmt.Errorf("download image empty body")
+		return webDownloadedImage{}, fmt.Errorf("download image empty body")
 	}
 	mime := resp.Header.Get("Content-Type")
 	if idx := strings.Index(mime, ";"); idx >= 0 {
@@ -1399,7 +1479,12 @@ func (p *Provider) webDownloadAsDataURL(ctx context.Context, client *http.Client
 	if mime == "" || !strings.HasPrefix(mime, "image/") {
 		mime = http.DetectContentType(data)
 	}
-	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data), mime, nil
+	out := webDownloadedImage{
+		DataURL: "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data),
+		Mime:    mime,
+	}
+	out.Width, out.Height = decodeImageSize(data)
+	return out, nil
 }
 
 func (p *Provider) webUploadImage(ctx context.Context, client *http.Client, uploadClient *http.Client, base string, fp webFP, token, ref, name string) (webUploadMeta, error) {
