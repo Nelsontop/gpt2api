@@ -363,6 +363,19 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 			return nil, err
 		}
 		fileIDs, sedimentIDs, directURLs = filterWebGeneratedAssetIDs(fileIDs, sedimentIDs, directURLs, refs)
+		// 上游内容安全拦截：助手仅返回文本（如"非常抱歉，该提示可能违反了..."）且无任何图片。
+		// 直接以原文报错，避免空轮询到超时并把文案埋在诊断串里，也让任务立即失败并透传文案给用户。
+		if len(fileIDs) == 0 && len(sedimentIDs) == 0 && len(directURLs) == 0 && provider.IsGPTSafetyModeration(lastText) {
+			logUpstream(ctx, req, provider.UpstreamLogEntry{
+				Provider:        "gpt",
+				Stage:           "web.moderation",
+				Method:          "POST",
+				URL:             base + "/backend-api/f/conversation",
+				ResponseExcerpt: snippet([]byte(lastText), 320),
+				Meta:            map[string]any{"conversation_id": conversationID},
+			})
+			return nil, fmt.Errorf("gpt image2 web moderation: %s", snippet([]byte(lastText), 220))
+		}
 		logUpstream(ctx, req, provider.UpstreamLogEntry{
 			Provider:        "gpt",
 			Stage:           "web.conversation",
@@ -386,6 +399,18 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 				pollFileIDs, pollSedimentIDs, pollURLs, pollErr := p.webConversationImageIDs(ctx, client, base, fp, req.Credential, conversationID, refs)
 				pollCount++
 				if pollErr != nil {
+					if isGPTWebAuth401(pollErr) {
+						logUpstream(ctx, req, provider.UpstreamLogEntry{
+							Provider:        "gpt",
+							Stage:           "web.poll",
+							Method:          "GET",
+							URL:             base + "/backend-api/conversation/" + conversationID,
+							ResponseExcerpt: snippet([]byte(lastText), 160),
+							Error:           snippet([]byte(pollErr.Error()), 600),
+							Meta:            map[string]any{"poll_count": pollCount, "conversation_id": conversationID, "abort": "oauth_401"},
+						})
+						return nil, pollErr
+					}
 					pollError = pollErr.Error()
 				}
 				addUniqueString(&fileIDs, pollFileIDs...)
@@ -394,6 +419,17 @@ func (p *Provider) generateImage2Web(ctx context.Context, req *provider.Request)
 				if pollCount == 1 || pollCount%6 == 0 {
 					libFileIDs, libErr := p.webLibraryImageIDs(ctx, client, base, fp, req.Credential, conversationID, refs)
 					if libErr != nil {
+						if isGPTWebAuth401(libErr) {
+							logUpstream(ctx, req, provider.UpstreamLogEntry{
+								Provider: "gpt",
+								Stage:    "web.library",
+								Method:   "POST",
+								URL:      base + "/backend-api/files/library",
+								Error:    snippet([]byte(libErr.Error()), 600),
+								Meta:     map[string]any{"conversation_id": conversationID, "abort": "oauth_401"},
+							})
+							return nil, libErr
+						}
 						libraryError = libErr.Error()
 					}
 					addUniqueString(&fileIDs, libFileIDs...)
@@ -1107,6 +1143,17 @@ func webImageMessageContent(prompt string, refs []webUploadMeta) (map[string]any
 		metadata["attachments"] = attachments
 	}
 	return content, metadata
+}
+
+// isGPTWebAuth401 报告一个 gpt image2 web 错误是否为确定性的 OAuth 401
+// （如 token_revoked / invalidated oauth token）。这类失败不会因继续轮询而自愈，
+// 轮询循环应立即中止并把错误上抛，让调度层标记账号并轮换重试，而不是空耗到超时。
+func isGPTWebAuth401(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "gpt image2 web ") && strings.Contains(msg, " 401")
 }
 
 func (p *Provider) webPollImageResults(ctx context.Context, client *http.Client, base string, fp webFP, token, conversationID string, timeout time.Duration, refs []webUploadMeta) ([]string, []string, []string, error) {
