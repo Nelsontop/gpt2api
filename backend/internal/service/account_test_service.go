@@ -183,10 +183,11 @@ func (s *AccountTestService) Test(ctx context.Context, account *model.Account) (
 		}
 		now := time.Now().UTC()
 		_ = s.accountRepo.Update(ctx, account.ID, map[string]any{
-			"last_test_at":         now,
-			"last_test_status":     model.AccountTestFail,
-			"last_test_latency_ms": 0,
-			"last_test_error":      errMsg,
+			"last_test_at":              now,
+			"last_test_status":          model.AccountTestFail,
+			"last_test_latency_ms":      0,
+			"last_test_error":           errMsg,
+			"consecutive_test_failures": gorm.Expr("consecutive_test_failures + 1"),
 		})
 		return &dto.AccountTestResp{OK: false, Error: errMsg}, nil
 	}
@@ -237,6 +238,12 @@ func (s *AccountTestService) Test(ctx context.Context, account *model.Account) (
 		updates["error_count"] = 0
 		updates["cooldown_until"] = nil
 		updates["last_error"] = nil
+	}
+	// 连续失败计数：成功清零，失败累加，用于巡检删除前的确认。
+	if ok {
+		updates["consecutive_test_failures"] = 0
+	} else {
+		updates["consecutive_test_failures"] = gorm.Expr("consecutive_test_failures + 1")
 	}
 	_ = s.accountRepo.Update(ctx, account.ID, updates)
 
@@ -1110,7 +1117,7 @@ func (s *AccountTestService) TestProxy(ctx context.Context, p *model.Proxy) (*dt
 	if err != nil {
 		return nil, errcode.Internal.Wrap(err)
 	}
-	target := "https://httpbin.org/ip"
+	target := "https://www.google.com/generate_204"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return nil, errcode.Internal.Wrap(err)

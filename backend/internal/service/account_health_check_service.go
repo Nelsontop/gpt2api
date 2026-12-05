@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -187,11 +188,12 @@ func (s *AccountHealthCheckService) runOnce(ctx context.Context) {
 
 	// 并发测试，限制并发数
 	var (
-		mu     sync.Mutex
-		failed []uint64
-		passed []uint64
-		sem    = make(chan struct{}, 5) // 最多 5 个并发
-		wg     sync.WaitGroup
+		mu           sync.Mutex
+		failed       []checkFailure
+		passed       []uint64
+		quotaExhaust int
+		sem          = make(chan struct{}, 5) // 最多 5 个并发
+		wg           sync.WaitGroup
 	)
 
 	for _, acc := range allAccounts {
@@ -214,7 +216,7 @@ func (s *AccountHealthCheckService) runOnce(ctx context.Context) {
 			resp, err := s.testSvc.Test(ctx, a)
 			if err != nil {
 				mu.Lock()
-				failed = append(failed, a.ID)
+				failed = append(failed, checkFailure{accountID: a.ID, errMsg: err.Error()})
 				mu.Unlock()
 				logger.L().Warn("account health check: test error",
 					zap.Uint64("id", a.ID),
@@ -226,12 +228,31 @@ func (s *AccountHealthCheckService) runOnce(ctx context.Context) {
 			}
 
 			if resp.OK {
-				mu.Lock()
-				passed = append(passed, a.ID)
-				mu.Unlock()
+				// OAuth/Cookie 账号额外检查用量：探测定量有数据但剩余配额为 0 视为已用完。
+				// 配额耗尽是临时状态，等待配额重置即可，不做删除。
+				if (a.AuthType == model.AuthTypeOAuth || a.AuthType == model.AuthTypeCookie) &&
+					resp.ImageQuotaRemaining <= 0 &&
+					(resp.ImageQuotaTotal > 0 || resp.PlanType != "") {
+					mu.Lock()
+					quotaExhaust++
+					mu.Unlock()
+					logger.L().Warn("account health check: quota exhausted",
+						zap.Uint64("id", a.ID),
+						zap.String("name", a.Name),
+						zap.String("provider", a.Provider),
+						zap.String("auth_type", a.AuthType),
+						zap.String("plan_type", resp.PlanType),
+						zap.Int("quota_remaining", resp.ImageQuotaRemaining),
+						zap.Int("quota_total", resp.ImageQuotaTotal),
+					)
+				} else {
+					mu.Lock()
+					passed = append(passed, a.ID)
+					mu.Unlock()
+				}
 			} else {
 				mu.Lock()
-				failed = append(failed, a.ID)
+				failed = append(failed, checkFailure{accountID: a.ID, errMsg: resp.Error})
 				mu.Unlock()
 				logger.L().Warn("account health check: test failed",
 					zap.Uint64("id", a.ID),
@@ -244,19 +265,30 @@ func (s *AccountHealthCheckService) runOnce(ctx context.Context) {
 	}
 	wg.Wait()
 
-	// 批量删除测试失败的账号（排除 Banned 状态，Banned 需手动处理）
+	// 仅删除「连续多次」确认凭证失效的账号。
+	// TLS/代理/Cloudflare/超时等瞬时错误只重试，不删除，避免误删仍有 AT+RT 的健康账号。
 	deleted := 0
-	for _, id := range failed {
-		acc, err := s.accountRepo.GetByID(ctx, id)
+	deferred := 0
+	for _, f := range failed {
+		acc, err := s.accountRepo.GetByID(ctx, f.accountID)
 		if err != nil || acc == nil {
 			continue
 		}
 		if acc.Status == model.AccountStatusBanned || acc.Status == model.AccountStatusDisabled {
 			continue
 		}
-		if err := s.accountRepo.SoftDelete(ctx, id); err != nil {
+		if !shouldDeleteAccountAfterTestFailure(acc, f.errMsg) {
+			deferred++
+			logger.L().Info("account health check: failure deferred for retry",
+				zap.Uint64("id", f.accountID),
+				zap.Int("consecutive_failures", acc.ConsecutiveTestFailures),
+				zap.String("error", f.errMsg),
+			)
+			continue
+		}
+		if err := s.accountRepo.SoftDelete(ctx, f.accountID); err != nil {
 			logger.L().Error("account health check: disable failed",
-				zap.Uint64("id", id),
+				zap.Uint64("id", f.accountID),
 				zap.Error(err),
 			)
 			continue
@@ -273,16 +305,86 @@ func (s *AccountHealthCheckService) runOnce(ctx context.Context) {
 		s.pool.Reload(p)
 	}
 
-	// GPT 可用账号不足时自动注册补号
-	s.autoRegisterIfLow(ctx)
+	// GPT 可用账号不足时自动注册补号（需配置开关开启）
+	if s.cfgSvc.AutoRegisterEnabled(ctx) {
+		s.autoRegisterIfLow(ctx)
+	}
 
 	logger.L().Info("account health check completed",
 		zap.Int("total", len(allAccounts)),
 		zap.Int("passed", len(passed)),
 		zap.Int("failed", len(failed)),
+		zap.Int("deferred", deferred),
+		zap.Int("quota_exhausted", quotaExhaust),
 		zap.Int("deleted", deleted),
 		zap.Duration("duration", time.Since(start)),
 	)
+}
+
+// checkFailure 一次巡检失败的账号与错误信息。
+type checkFailure struct {
+	accountID uint64
+	errMsg    string
+}
+
+// 连续失败达到该次数且错误类型为凭证失效时，才允许删除账号。
+const accountFailureDeleteThreshold = 3
+
+type testFailureKind int
+
+const (
+	// testFailureTransient 网络/TLS/代理/Cloudflare/超时等瞬时错误，重试即可。
+	testFailureTransient testFailureKind = iota
+	// testFailureCredential 凭证被服务端判定失效，重试无法恢复。
+	testFailureCredential
+)
+
+// credentialFailureMarkers 判定凭证失效的错误特征（按小写匹配）。
+var credentialFailureMarkers = []string{
+	"token 已被撤销",
+	"token has been invalidated",
+	"token_revoked",
+	"invalidated oauth token",
+	"invalid_grant",
+	"400101",
+	"缺少 refresh_token",
+	"未配置 refresh_token",
+	"请提供 refresh_token",
+}
+
+// retryableFailureMarkers 配置/解密类错误，优先按可重试处理，
+// 避免把「有 RT 但 client_id 缺失」这类可修复问题误判为凭证失效。
+var retryableFailureMarkers = []string{
+	"missing client_id",
+	"缺少 client_id",
+	"请重新导入",
+	"decrypt",
+	"解密",
+}
+
+// classifyTestFailure 区分瞬时错误与凭证失效。
+// 默认按瞬时错误处理，宁可重试也不误删。
+func classifyTestFailure(errMsg string) testFailureKind {
+	msg := strings.ToLower(errMsg)
+	for _, marker := range retryableFailureMarkers {
+		if strings.Contains(msg, marker) {
+			return testFailureTransient
+		}
+	}
+	for _, marker := range credentialFailureMarkers {
+		if strings.Contains(msg, marker) {
+			return testFailureCredential
+		}
+	}
+	return testFailureTransient
+}
+
+// shouldDeleteAccountAfterTestFailure 仅当错误确认是凭证失效且连续失败达到阈值时才删除账号。
+func shouldDeleteAccountAfterTestFailure(acc *model.Account, errMsg string) bool {
+	if acc == nil || classifyTestFailure(errMsg) != testFailureCredential {
+		return false
+	}
+	return acc.ConsecutiveTestFailures >= accountFailureDeleteThreshold
 }
 
 const autoRegisterThreshold = 10
