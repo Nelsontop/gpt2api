@@ -4,7 +4,7 @@ import { BrowserRouter } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 import App from './App';
-import { setUnauthorizedHandler } from './lib/api';
+import { setUnauthorizedHandler, setOnTokenRefreshed } from './lib/api';
 import { useAuthStore } from './stores/auth';
 import { toast } from './stores/toast';
 import '@kleinai/theme/tokens.css';
@@ -23,6 +23,10 @@ setUnauthorizedHandler(() => {
   if (typeof window !== 'undefined' && !window.location.pathname.endsWith('/login')) {
     window.location.href = '/login';
   }
+});
+
+setOnTokenRefreshed((token) => {
+  useAuthStore.setState({ token });
 });
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(

@@ -84,6 +84,18 @@ export function setUnauthorizedHandler(fn: () => void) {
   unauthorizedHandler = fn;
 }
 
+let onTokenRefreshed: ((token: StoredToken) => void) | null = null;
+export function setOnTokenRefreshed(fn: (token: StoredToken) => void) {
+  onTokenRefreshed = fn;
+}
+
+// -- Token refresh shared-promise dedup --
+let refreshingPromise: Promise<StoredToken | null> | null = null;
+
+function isRefreshUrl(url?: string): boolean {
+  return !!url && (url.includes('/auth/refresh') || url.endsWith('/auth/refresh'));
+}
+
 api.interceptors.response.use(
   (res) => {
     const body = res.data as ApiBody<unknown>;
@@ -97,10 +109,65 @@ api.interceptors.response.use(
     const body = err.response?.data;
     const msg = body?.msg ?? friendlyHttpError(status, err.message);
     const code = body?.code ?? status ?? -1;
+
     if (status === 401) {
-      clearToken();
-      unauthorizedHandler?.();
+      // 如果 refresh 请求本身 401，直接登出
+      if (isRefreshUrl(err.config?.url)) {
+        clearToken();
+        unauthorizedHandler?.();
+        return Promise.reject(
+          new ApiError(msg, code, { httpStatus: status, traceId: body?.trace_id }),
+        );
+      }
+
+      // 去重：多个并发 401 只触发一次 refresh
+      if (!refreshingPromise) {
+        const tok = loadToken();
+        if (!tok?.refresh) {
+          clearToken();
+          unauthorizedHandler?.();
+          return Promise.reject(
+            new ApiError(msg, code, { httpStatus: status, traceId: body?.trace_id }),
+          );
+        }
+
+        refreshingPromise = (async () => {
+          try {
+            const base = api.defaults.baseURL || '';
+            const resp = await fetch(`${base}/auth/refresh`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+              body: JSON.stringify({ refresh_token: tok.refresh }),
+            });
+            const respBody = (await resp.json()) as ApiBody<TokenPair>;
+            if (!resp.ok || (respBody && respBody.code !== 0)) {
+              throw new Error(respBody?.msg || 'token refresh failed');
+            }
+            const stored = saveToken(respBody.data!);
+            onTokenRefreshed?.(stored);
+            return stored;
+          } catch {
+            clearToken();
+            unauthorizedHandler?.();
+            return null;
+          } finally {
+            refreshingPromise = null;
+          }
+        })();
+      }
+
+      // 排队等 refresh 完成后重试原请求
+      return refreshingPromise.then((newToken) => {
+        if (newToken && err.config) {
+          err.config.headers.set?.('Authorization', `${newToken.type} ${newToken.access}`);
+          return api.request(err.config);
+        }
+        return Promise.reject(
+          new ApiError(msg, code, { httpStatus: status, traceId: body?.trace_id }),
+        );
+      });
     }
+
     return Promise.reject(
       new ApiError(msg, code, { httpStatus: status, traceId: body?.trace_id }),
     );

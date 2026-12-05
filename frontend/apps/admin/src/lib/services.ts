@@ -55,6 +55,12 @@ export const authApi = {
   me: () => request<AdminMe>({ url: '/auth/me', method: 'GET' }),
   changePassword: (body: { old_password: string; new_password: string }) =>
     request<{ ok: boolean }>({ url: '/auth/password', method: 'POST', data: body }),
+  refresh: (refresh_token: string) =>
+    request<AdminLoginResp['token']>({
+      method: 'POST',
+      url: '/auth/refresh',
+      data: { refresh_token },
+    }),
 };
 
 export const dashboardApi = {

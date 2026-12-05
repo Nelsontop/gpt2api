@@ -16,6 +16,7 @@ interface FormState {
   tolerance_circuit_cooldown_seconds: number;
   tolerance_health_check_enabled: boolean;
   tolerance_health_check_cron: string;
+  tolerance_auto_register_enabled: boolean;
   proxy_global_enabled: boolean;
   proxy_selection_mode: 'fixed' | 'random';
   proxy_global_id: number;
@@ -50,6 +51,7 @@ const DEFAULT_FORM: FormState = {
   tolerance_circuit_cooldown_seconds: 300,
   tolerance_health_check_enabled: true,
   tolerance_health_check_cron: '0 */1 * * *',
+  tolerance_auto_register_enabled: false,
   proxy_global_enabled: false,
   proxy_selection_mode: 'fixed',
   proxy_global_id: 0,
@@ -93,6 +95,7 @@ function fromSettings(s: SystemSettings | undefined): FormState {
     tolerance_circuit_cooldown_seconds: asNum(s['tolerance.circuit_cooldown_seconds'], 300),
     tolerance_health_check_enabled: asBool(s['tolerance.health_check_enabled'], true),
     tolerance_health_check_cron: asStr(s['tolerance.health_check_cron'], '0 9 * * *'),
+    tolerance_auto_register_enabled: asBool(s['tolerance.auto_register_enabled'], false),
     proxy_global_enabled: asBool(s['proxy.global_enabled']),
     proxy_selection_mode: asStr(s['proxy.selection_mode'], 'fixed') === 'random' ? 'random' : 'fixed',
     proxy_global_id: asNum(s['proxy.global_id'], 0),
@@ -129,6 +132,7 @@ function toPayload(f: FormState): Partial<SystemSettings> {
     'tolerance.circuit_cooldown_seconds': Number(f.tolerance_circuit_cooldown_seconds) || 0,
     'tolerance.health_check_enabled': f.tolerance_health_check_enabled,
     'tolerance.health_check_cron': f.tolerance_health_check_cron,
+    'tolerance.auto_register_enabled': f.tolerance_auto_register_enabled,
     'proxy.global_enabled': f.proxy_global_enabled,
     'proxy.selection_mode': f.proxy_selection_mode,
     'proxy.global_id': Number(f.proxy_global_id) || 0,
@@ -235,6 +239,7 @@ export default function ConfigPage() {
                 disabled={!form.tolerance_health_check_enabled}
               />
             </Field>
+            <Toggle label="巡检时自动注册补号" checked={form.tolerance_auto_register_enabled} onChange={(v) => set('tolerance_auto_register_enabled', v)} />
           </Section>
 
           <Section icon={<Database size={18} />} title="刷新与存储" desc="控制 OAuth 刷新窗口、全局代理和生成历史保留周期。">

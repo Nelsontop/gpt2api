@@ -6,7 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { applyThemeMode } from '@kleinai/theme';
 
 import App from './App';
-import { setUnauthorizedHandler } from './lib/api';
+import { setUnauthorizedHandler, setOnTokenRefreshed } from './lib/api';
 import { useAuthStore } from './stores/auth';
 import { useLoginGateStore } from './stores/loginGate';
 import { toast } from './stores/toast';
@@ -21,6 +21,10 @@ setUnauthorizedHandler(() => {
   toast.error('登录已过期，请重新登录');
   // 让 token 失效的请求触发登录浮层，而不是粗暴跳转
   useLoginGateStore.getState().openGate({ hint: '登录态已失效，请重新登录' });
+});
+
+setOnTokenRefreshed((token) => {
+  useAuthStore.setState({ token });
 });
 
 const qc = new QueryClient({
