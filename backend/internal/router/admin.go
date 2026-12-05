@@ -83,6 +83,7 @@ func MountAdmin(r *gin.Engine, deps *bootstrap.Deps) *service.AccountPool {
 		auth.Use(middleware.RateLimitIP(deps.Limiter, 30))
 	}
 	auth.POST("/login", authH.Login)
+	auth.POST("/refresh", authH.Refresh)
 	v1.GET("/logs/generations/:task_id/preview", logH.GenerationPreview)
 
 	// 登录后接口

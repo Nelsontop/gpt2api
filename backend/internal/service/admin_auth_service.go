@@ -53,21 +53,50 @@ func (s *AdminAuthService) Login(ctx context.Context, req *dto.LoginReq, ip stri
 		roles = append(roles, role.Code)
 	}
 
+	tok, err := s.issue(u, roles)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = s.repo.UpdateLogin(ctx, u.ID, ip)
+	return u, tok, nil
+}
+
+// Refresh 用 refresh token 换新 token pair。
+func (s *AdminAuthService) Refresh(ctx context.Context, refresh string) (*dto.TokenPair, error) {
+	cl, err := s.jwt.ParseRefresh(refresh)
+	if err != nil {
+		return nil, errcode.TokenExpired.Wrap(err)
+	}
+	u, err := s.repo.GetByID(ctx, cl.UID)
+	if err != nil {
+		return nil, errcode.Unauthorized.WithMsg("管理员不存在")
+	}
+	if !u.IsActive() {
+		return nil, errcode.Forbidden.WithMsg("账号已停用")
+	}
+	role, _ := s.repo.GetRoleByID(ctx, u.RoleID)
+	roles := []string{}
+	if role != nil {
+		roles = append(roles, role.Code)
+	}
+	return s.issue(u, roles)
+}
+
+// issue 颁发 access + refresh token pair。
+func (s *AdminAuthService) issue(u *model.AdminUser, roles []string) (*dto.TokenPair, error) {
 	jti := uuid.NewString()
 	access, accExp, err := s.jwt.IssueAccess(u.ID, jwtx.SubjectAdmin, jti, roles)
 	if err != nil {
-		return nil, nil, errcode.Internal.Wrap(err)
+		return nil, errcode.Internal.Wrap(err)
 	}
-	refresh, refExp, err := s.jwt.IssueRefresh(u.ID, jwtx.SubjectAdmin, jti)
+	refreshTok, refExp, err := s.jwt.IssueRefresh(u.ID, jwtx.SubjectAdmin, jti)
 	if err != nil {
-		return nil, nil, errcode.Internal.Wrap(err)
+		return nil, errcode.Internal.Wrap(err)
 	}
-	_ = s.repo.UpdateLogin(ctx, u.ID, ip)
-
 	now := time.Now()
-	return u, &dto.TokenPair{
+	return &dto.TokenPair{
 		AccessToken:     access,
-		RefreshToken:    refresh,
+		RefreshToken:    refreshTok,
 		TokenType:       "Bearer",
 		AccessExpireIn:  int64(accExp.Sub(now).Seconds()),
 		RefreshExpireIn: int64(refExp.Sub(now).Seconds()),

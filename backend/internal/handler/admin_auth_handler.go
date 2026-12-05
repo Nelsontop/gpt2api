@@ -69,6 +69,21 @@ func (h *AdminAuthHandler) Me(c *gin.Context) {
 	})
 }
 
+// Refresh POST /admin/api/v1/auth/refresh
+func (h *AdminAuthHandler) Refresh(c *gin.Context) {
+	var req dto.RefreshReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.Fail(c, validator.Translate(err))
+		return
+	}
+	tok, err := h.auth.Refresh(c.Request.Context(), req.RefreshToken)
+	if err != nil {
+		response.Fail(c, err)
+		return
+	}
+	response.OK(c, tok)
+}
+
 // ChangePassword POST /admin/api/v1/auth/password
 func (h *AdminAuthHandler) ChangePassword(c *gin.Context) {
 	uid := middleware.MustUID(c)
