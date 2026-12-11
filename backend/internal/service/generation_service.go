@@ -1385,11 +1385,22 @@ func retryableProviderError(err error) bool {
 		return true
 	}
 
-	// context 取消/超时不是账号级问题，不可重试
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	// 手工取消（用户取消 / 进程收尾）不是上游故障：报文里带什么网络特征都不重试。
+	if errors.Is(err, context.Canceled) || strings.Contains(msg, "context canceled") {
 		return false
 	}
-	if strings.Contains(msg, "context canceled") || strings.Contains(msg, "context deadline exceeded") {
+
+	// 网络层瞬时故障：DNS / TCP / TLS / 等响应头阶段的抖动，换一条连接即可自愈。
+	// 必须排在下面的 context deadline 判定之前：2026-12-11 出口代理抖动的 tls handshake
+	// 超时报文同时含 "context deadline exceeded"，若先按 deadline 判死，一次抖动就被当成
+	// 永久失败，随后 markProviderFailed 把账号打进冷却、后续请求 pick account 直接空池。
+	if isNetworkTransientError(err) {
+		return true
+	}
+
+	// 纯超时：握手 / 等响应头以外的超时不可重试，典型是 "gpt image2 web wait: context
+	// deadline exceeded" 这类业务等待超时——它是上游在算图/排队，重放只会重复消耗时长。
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "context deadline exceeded") {
 		return false
 	}
 	return isFatalOAuthRefreshError(err) ||
@@ -1410,6 +1421,47 @@ func retryableProviderError(err error) bool {
 		strings.Contains(msg, "returned 0 image") ||
 		strings.Contains(msg, "http 5") || // 5xx
 		strings.Contains(msg, "curltransport: exit status 35") // SSL connect error
+}
+
+// networkTransientMarkers 是网络层瞬时故障的报文特征（2026-12-11 出口代理抖动实测）。
+// 这些失败都发生在 DNS / TCP / TLS 握手 / 等响应头阶段，与账号凭证、模型、提示语无关：
+// 换一条连接（重试）即可自愈，因此既不该判死任务，也不该把账号记成故障。
+//
+// 关键点：tls handshake 与 client.timeout exceeded while awaiting headers 会和
+// "context deadline exceeded" 出现在同一条报文里，例如
+//
+//	refresh OAuth access_token failed: Post "https://auth.openai.com/oauth/token":
+//	tls handshake to auth.openai.com failed: context deadline exceeded
+//	(Client.Timeout exceeded while awaiting headers)
+//
+// 这是"握手 / 等响应头超时"，不是"业务等待超时"，所以 retryableProviderError 必须先认
+// 这两个特征、再按 context deadline 判死；顺序反了就等于把代理抖动当永久失败。
+var networkTransientMarkers = []string{
+	"tls handshake",
+	"connection reset by peer",
+	"i/o timeout",
+	"no such host",
+	"connection refused",
+	"temporary failure in name resolution",
+	"use of closed network connection",
+	"client.timeout exceeded while awaiting headers",
+}
+
+// isNetworkTransientError 判定错误是否属于网络层瞬时故障（见 networkTransientMarkers）。
+// 纯判定、无副作用，retryableProviderError（要不要重试）与 decideAccountFailure
+// （账号怎么记账）共用同一份口径，避免两处漂移。
+// 注意：只认网络层报文特征，"web wait: context deadline exceeded" 这类业务等待超时不算。
+func isNetworkTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range networkTransientMarkers {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // callProviderWithStreamRetry 发起一次 provider 调用；命中断流（isStreamReadError）时
@@ -1581,16 +1633,24 @@ type accountFailureDecision struct {
 
 // decideAccountFailure 把 provider 错误分类成账号记账动作。语义基线：
 //   - 断流（stream read / stream decode）：{Suspect:false, Transient} —— 只记 last_error，不熔断。
+//   - 网络层瞬时故障（TLS 握手 / connection reset / DNS / 等响应头超时）：同断流口径，
+//     {Suspect:false, Transient} —— 链路抖动不是账号故障，不 MarkSuspect、不进冷却。
+//   - 业务等待超时（"web wait: context deadline exceeded"）：不算网络层，走下面的默认分支。
 //   - 用户提示触发上游内容安全拦截：{Suspect:true, None} —— 账号无责，不冷却。
 //   - GPT 401 / gpt web 风控 403：{Suspect:true, Transient}。
 //   - usage_limit_reached：{Suspect:true, Quota}。
-//   - 其它（429 / 5xx / 未分类）：{Suspect:true, Fatal}，冷却时长由 providerCooldown 决定。
+//   - 其它（429 / 5xx / 业务超时 / 未分类）：{Suspect:true, Fatal}，冷却时长由 providerCooldown 决定。
 func decideAccountFailure(prov string, err error) accountFailureDecision {
 	if err == nil {
 		// 生产路径只在 err != nil 时调用；这里给出无副作用结果，避免纯函数被误用时 panic。
 		return accountFailureDecision{Suspect: false, Action: accountFailureActionNone}
 	}
 	if streamErrorIsTransient(err) {
+		return accountFailureDecision{Suspect: false, Action: accountFailureActionTransient}
+	}
+	// 网络层瞬时故障与断流同口径：只记 last_error，不升级成账号故障。
+	// 单账号池下这一条尤其关键——一次握手超时若 MarkSuspect + 8~10 分钟冷却，池子直接空掉。
+	if isNetworkTransientError(err) {
 		return accountFailureDecision{Suspect: false, Action: accountFailureActionTransient}
 	}
 	// 其余错误保持既有语义：先 MarkSuspect，再按类型决定是否冷却。
